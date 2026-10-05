@@ -114,6 +114,9 @@ The service returns its static Logto client through a constrained DCR shim.
 It proxies authorization and token requests on its own origin because remote
 MCP clients require same-origin OAuth metadata. It does not mint tokens.
 
+Sharing an address book with a delegate is an owner-run WebDAV ACL change,
+not a tool of this server; see [docs/sharing.md](docs/sharing.md).
+
 ## Deployment
 
 - [`compose.yaml`](compose.yaml) is the smallest local/self-hosted example.
