@@ -66,6 +66,9 @@ url = "2.5"
 # `local_name()` matching keeps us robust against Stalwart's prefix choices.
 # No DTD/entity expansion is enabled, so there is no XXE surface.
 quick-xml = "0.41"
+# Tree XML parsing for WebDAV ACL documents (`src/sharing.rs`), the same
+# crate and version caldav-mcp uses so the module stays identical.
+roxmltree = "0.20"
 
 [dev-dependencies]
 # Mock Stalwart CardDAV + Logto JWKS endpoints in integration tests.

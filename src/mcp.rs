@@ -21,9 +21,10 @@ use tracing::{Instrument as _, Span};
 use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
-use crate::carddav_client::{CardDavClient, CardDavError, DavContact};
+use crate::carddav_client::{CardDavClient, CardDavError, DavContact, ShareOutcome};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
+use crate::sharing::Rights;
 
 const MAX_CONTACT_LIMIT: usize = 100;
 /// Widest birthday window. A year covers every card exactly once, so anything
@@ -140,7 +141,9 @@ fn map_carddav_err(error: CardDavError) -> ErrorData {
         | CardDavError::Conflict
         | CardDavError::TooLarge
         | CardDavError::InvalidHref(_)
-        | CardDavError::InvalidData(_) => ErrorData::invalid_params(error.to_string(), None),
+        | CardDavError::InvalidData(_)
+        | CardDavError::ShareRefused(_)
+        | CardDavError::ShareMismatch(_) => ErrorData::invalid_params(error.to_string(), None),
         other => ErrorData::internal_error(other.to_string(), None),
     }
 }
@@ -209,6 +212,12 @@ pub struct AddressBookSummary {
     pub href: String,
     pub name: String,
     pub ctag: Option<String>,
+    /// Principal href of the owner.
+    pub owner: Option<String>,
+    /// `owner`, `read`, `read-write`, `custom` or `none`.
+    pub rights: String,
+    /// True when the address book belongs to someone else.
+    pub shared: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -359,6 +368,25 @@ pub struct UpdateContactParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ShareCollectionParams {
+    /// Href of an address book you own, as `list_address_books` returns it.
+    pub collection_href: String,
+    /// The grantee's e-mail address (required to grant) or principal href
+    /// (`/dav/pal/<name>/`, as their `whoami` reports it).
+    pub principal: String,
+    /// The grantee's principal href when `principal` is an e-mail address and
+    /// Stalwart does not let you look the address up.
+    #[serde(default)]
+    pub principal_href: Option<String>,
+    /// `read` or `read-write`. Required unless `remove` is true.
+    #[serde(default)]
+    pub rights: Option<Rights>,
+    /// Remove the grantee's access instead of granting it.
+    #[serde(default)]
+    pub remove: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct DeleteContactParams {
     /// Contact href returned by `list_contacts` or `search_contacts`.
     pub contact_href: String,
@@ -423,7 +451,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List every CardDAV address book available to the authenticated user.",
+        description = "List the authenticated user's CardDAV address books and those shared with them. Each carries owner (principal href), rights (owner, read, read-write, custom) and shared. Contact tools accept every href returned here unchanged.",
         annotations(
             title = "List address books",
             read_only_hint = true,
@@ -454,6 +482,9 @@ impl CardDavMcpService {
                     href: book.href,
                     name: book.display_name,
                     ctag: book.ctag,
+                    owner: book.owner,
+                    rights: book.rights.to_owned(),
+                    shared: book.shared,
                 })
                 .collect::<Vec<_>>();
             count = Some(books.len());
@@ -875,6 +906,73 @@ impl CardDavMcpService {
         self.react_to_auth_expiry(&ctx, &mut result).await;
         emit_tool_audit(
             "delete_contact",
+            &user,
+            Some(&resource),
+            started,
+            None,
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Owner only: grant one person read or read-write access to one address book you own, or remove it (remove=true). Returns the resulting ACL. Refuses, writing nothing, if the address book already carries an access entry for anyone else: Stalwart's ACL method replaces the whole list and cannot take another grantee's entry back as it reads it. read-write sends DAV:read, write, write-content, bind and unbind; in Stalwart DAV:write also lets the grantee delete the address book itself.",
+        annotations(
+            title = "Share address book",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn share_collection(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ShareCollectionParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let user = identity_from_ctx(&ctx)
+            .and_then(|identity| identity.email)
+            .unwrap_or_default();
+        let resource = params.collection_href.clone();
+        let span = make_tool_span("share_collection", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let rights = match (params.remove, params.rights) {
+                (true, None) => None,
+                (false, Some(rights)) => Some(rights),
+                (true, Some(_)) => {
+                    return Err(ErrorData::invalid_params(
+                        "remove=true takes no rights",
+                        None,
+                    ));
+                }
+                (false, None) => {
+                    return Err(ErrorData::invalid_params(
+                        "rights is required unless remove=true",
+                        None,
+                    ));
+                }
+            };
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let outcome: ShareOutcome = self
+                .carddav
+                .share_collection(
+                    &token.0,
+                    &params.collection_href,
+                    &params.principal,
+                    params.principal_href.as_deref(),
+                    rights,
+                )
+                .await
+                .map_err(map_carddav_err)?;
+            structured_result(&outcome)
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "share_collection",
             &user,
             Some(&resource),
             started,

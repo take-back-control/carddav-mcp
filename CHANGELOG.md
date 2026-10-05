@@ -2,6 +2,22 @@
 
 This project follows semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- `share_collection`: the owner grants one person `read` or `read-write` on
+  one address book, or removes it. Refuses, writing nothing, if the address
+  book carries an ACE for anyone else; verifies the read-back and never undoes
+  a write automatically. See `docs/sharing.md`.
+- `list_address_books` returns shared address books with `owner`, `rights` and
+  `shared`, reading every `addressbook-home-set` href.
+
+### Fixed
+
+- Several `addressbook-home-set` hrefs were concatenated into one string,
+  breaking discovery when Stalwart's assisted discovery is off.
+
 ## [0.1.6] - 2026-08-29
 
 ### Added

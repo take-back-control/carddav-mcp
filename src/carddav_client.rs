@@ -4,7 +4,7 @@
 //! request. No app password, shared credential, or server-side contact store
 //! exists in this service.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,8 @@ use reqwest::{Method, StatusCode, Url};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
+
+use crate::sharing::{self, PlainEntry, Plan, PrincipalLookup, Rights};
 
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
@@ -41,6 +43,8 @@ const LIST_ADDRESSBOOKS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <d:resourcetype/>
     <d:displayname/>
     <cs:getctag/>
+    <d:owner/>
+    <d:current-user-privilege-set/>
   </d:prop>
 </d:propfind>"#;
 
@@ -69,12 +73,25 @@ pub enum CardDavError {
     Upstream { status: u16 },
     #[error("invalid CardDAV XML: {0}")]
     Xml(String),
+    /// `share_collection` refused before writing anything.
+    #[error("share refused, nothing written: {0}")]
+    ShareRefused(String),
+    /// The ACL was written but did not read back as asked. Nothing is undone
+    /// automatically: a cleanup write would replace the whole list again and
+    /// could drop an entry that appeared concurrently.
+    #[error("the ACL was written but the read-back did not match, and nothing was undone: {0}")]
+    ShareMismatch(String),
 }
 
 #[derive(Clone, Debug)]
 pub struct DavDiscovery {
     pub principal_href: String,
     pub addressbook_home_href: String,
+    /// Every href in `addressbook-home-set`. Stalwart lists one per account
+    /// the user can reach when its assisted discovery is off; with it on (the
+    /// default) this is the user's own home and shared books appear inside
+    /// it.
+    pub addressbook_home_hrefs: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +99,21 @@ pub struct DavAddressBook {
     pub href: String,
     pub display_name: String,
     pub ctag: Option<String>,
+    /// Principal href of the owner, from `DAV:owner`.
+    pub owner: Option<String>,
+    /// `owner`, `read`, `read-write`, `custom` or `none`.
+    pub rights: &'static str,
+    pub shared: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ShareOutcome {
+    pub collection: String,
+    pub owner: String,
+    pub grantee: String,
+    pub rights: Option<Rights>,
+    pub changed: bool,
+    pub acl: Vec<PlainEntry>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,20 +238,23 @@ impl CardDavClient {
             .propfind(token, principal_url, "0", ADDRESSBOOK_HOME_BODY)
             .await?;
         let responses = parse_multistatus(&home_response.body)?;
-        let addressbook_home_href = responses
+        let addressbook_home_hrefs = responses
             .iter()
-            .find_map(|r| r.addressbook_home.clone())
-            .ok_or_else(|| {
-                CardDavError::InvalidData(
-                    "principal response omitted addressbook-home-set".to_owned(),
-                )
-            })?;
+            .find(|r| !r.addressbook_homes.is_empty())
+            .map(|r| r.addressbook_homes.clone())
+            .unwrap_or_default();
+        let addressbook_home_href = addressbook_home_hrefs.first().cloned().ok_or_else(|| {
+            CardDavError::InvalidData("principal response omitted addressbook-home-set".to_owned())
+        })?;
 
         // Resolve once now to reject an off-origin home-set before caching it.
-        self.resolve_href(&addressbook_home_href)?;
+        for home in &addressbook_home_hrefs {
+            self.resolve_href(home)?;
+        }
         let discovery = DavDiscovery {
             principal_href,
             addressbook_home_href,
+            addressbook_home_hrefs,
         };
         self.discovery_insert(key, &discovery);
         Ok(discovery)
@@ -230,30 +265,238 @@ impl CardDavClient {
         token: &str,
     ) -> Result<Vec<DavAddressBook>, CardDavError> {
         let discovery = self.discover(token).await?;
-        let home_url = self.resolve_href(&discovery.addressbook_home_href)?;
-        let response = self
-            .propfind(token, home_url, "1", LIST_ADDRESSBOOKS_BODY)
-            .await?;
-        let parsed = parse_multistatus(&response.body)?;
-        let home_normalized = normalize_href(&discovery.addressbook_home_href);
+        let me = sharing::normalize_href(&discovery.principal_href, &self.base_url);
+        let homes: Vec<String> = discovery.addressbook_home_hrefs.clone();
+        let home_keys: HashSet<String> = homes.iter().map(|h| normalize_href(h)).collect();
+        let mut seen = HashSet::new();
         let mut books = Vec::new();
-        for item in parsed {
-            let Some(href) = item.href else { continue };
-            if !item.is_addressbook || normalize_href(&href) == home_normalized {
-                continue;
+        for home in &homes {
+            let home_url = self.resolve_href(home)?;
+            let response = self
+                .propfind(token, home_url, "1", LIST_ADDRESSBOOKS_BODY)
+                .await?;
+            let annotations = sharing::owners_and_rights(&String::from_utf8_lossy(&response.body));
+            for item in parse_multistatus(&response.body)? {
+                let Some(href) = item.href else { continue };
+                let key = normalize_href(&href);
+                if !item.is_addressbook || home_keys.contains(&key) || !seen.insert(key) {
+                    continue;
+                }
+                self.resolve_href(&href)?;
+                let (owner, rights) = annotations.get(&href).cloned().unwrap_or((None, "none"));
+                let shared = owner
+                    .as_deref()
+                    .and_then(|o| sharing::normalize_href(o, &self.base_url))
+                    .is_some_and(|o| Some(o) != me);
+                let display_name = item
+                    .display_name
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| href_tail(&href).unwrap_or_else(|| "Contacts".to_owned()));
+                books.push(DavAddressBook {
+                    href,
+                    display_name,
+                    ctag: item.ctag.filter(|ctag| !ctag.is_empty()),
+                    owner,
+                    rights,
+                    shared,
+                });
             }
-            self.resolve_href(&href)?;
-            let display_name = item
-                .display_name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| href_tail(&href).unwrap_or_else(|| "Contacts".to_owned()));
-            books.push(DavAddressBook {
-                href,
-                display_name,
-                ctag: item.ctag.filter(|ctag| !ctag.is_empty()),
-            });
         }
+        books.sort_by(|a, b| (a.shared, &a.display_name).cmp(&(b.shared, &b.display_name)));
         Ok(books)
+    }
+
+    /// Grant (`rights: Some`) or remove (`None`) one principal's access to
+    /// one address book the caller owns. See `crate::sharing` for the
+    /// Stalwart semantics and why any unrelated ACE refuses the change.
+    pub async fn share_collection(
+        &self,
+        token: &str,
+        collection_href: &str,
+        principal: &str,
+        principal_href: Option<&str>,
+        rights: Option<Rights>,
+    ) -> Result<ShareOutcome, CardDavError> {
+        let refuse = CardDavError::ShareRefused;
+        let (path, owner) = sharing::parse_collection_href(collection_href, "card", &self.base_url)
+            .map_err(CardDavError::InvalidData)?;
+        let grantee = sharing::parse_grantee(principal, principal_href, &self.base_url)
+            .map_err(CardDavError::InvalidData)?;
+
+        let discovery = self.discover(token).await?;
+        let me = sharing::normalize_href(&discovery.principal_href, &self.base_url)
+            .ok_or_else(|| refuse("the caller's principal href is unusable".to_owned()))?;
+        let owner_href = format!("{}{owner}/", sharing::PRINCIPAL_PREFIX);
+        if me != owner_href {
+            return Err(refuse(format!(
+                "{path} belongs to {owner_href}, not to the caller ({me}); only the owner shares a \
+                 collection"
+            )));
+        }
+        if grantee.href.as_deref() == Some(me.as_str()) {
+            return Err(refuse("the grantee is the owner".to_owned()));
+        }
+        let before = self.collection_acl(token, &path).await?;
+        if !before.is_addressbook {
+            return Err(refuse(format!("{path} is not an address book")));
+        }
+        let reported_owner = before
+            .owner
+            .as_deref()
+            .and_then(|o| sharing::normalize_href(o, &self.base_url));
+        if reported_owner.as_deref() != Some(me.as_str()) {
+            return Err(refuse(format!(
+                "{path} reports owner {}, not the caller",
+                reported_owner.as_deref().unwrap_or("none")
+            )));
+        }
+
+        let target = self.resolve_grantee(token, &grantee).await?;
+        if target == me {
+            return Err(refuse("the grantee is the owner".to_owned()));
+        }
+
+        let plan = sharing::plan(
+            &before,
+            &target,
+            grantee.email.as_deref(),
+            rights,
+            &self.base_url,
+        )
+        .map_err(refuse)?;
+        let Plan::Write(body) = plan else {
+            return Ok(ShareOutcome {
+                collection: path,
+                owner: me,
+                grantee: target,
+                rights,
+                changed: false,
+                acl: sharing::plain(&before),
+            });
+        };
+
+        let url = self.resolve_href(&path)?;
+        let method = Method::from_bytes(b"ACL")
+            .map_err(|e| CardDavError::InvalidData(format!("ACL method: {e}")))?;
+        let response = self
+            .send_keep_forbidden(
+                token,
+                self.http
+                    .request(method, url)
+                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .body(body),
+            )
+            .await?;
+        if !response.status.is_success() {
+            let condition = sharing::condition_of(&String::from_utf8_lossy(&response.body))
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            return Err(refuse(format!(
+                "Stalwart refused the ACL with HTTP {}{condition}",
+                response.status.as_u16()
+            )));
+        }
+
+        let after = self.collection_acl(token, &path).await.map_err(|e| {
+            CardDavError::ShareMismatch(format!("could not read the ACL back: {e}"))
+        })?;
+        sharing::verify(&after, &target, rights, &self.base_url).map_err(|reason| {
+            let observed: Vec<String> = sharing::plain(&after)
+                .into_iter()
+                .map(|e| format!("{} ({})", e.principal, e.rights))
+                .collect();
+            CardDavError::ShareMismatch(format!(
+                "{reason}; the collection now holds [{}]",
+                observed.join(", ")
+            ))
+        })?;
+        Ok(ShareOutcome {
+            collection: path,
+            owner: me,
+            grantee: target,
+            rights,
+            changed: true,
+            acl: sharing::plain(&after),
+        })
+    }
+
+    async fn collection_acl(
+        &self,
+        token: &str,
+        path: &str,
+    ) -> Result<sharing::CollectionAcl, CardDavError> {
+        let url = self.resolve_href(path)?;
+        let response = self
+            .propfind(token, url, "0", sharing::COLLECTION_ACL_PROPFIND)
+            .await?;
+        sharing::parse_collection_acl(&String::from_utf8_lossy(&response.body))
+            .map_err(CardDavError::ShareRefused)
+    }
+
+    async fn resolve_grantee(
+        &self,
+        token: &str,
+        grantee: &sharing::Grantee,
+    ) -> Result<String, CardDavError> {
+        let lookup = match &grantee.email {
+            Some(email) => {
+                let url = self.resolve_href(&format!("{}{email}/", sharing::PRINCIPAL_PREFIX))?;
+                let method = Method::from_bytes(b"PROPFIND")
+                    .map_err(|e| CardDavError::InvalidData(format!("PROPFIND method: {e}")))?;
+                let response = self
+                    .send_keep_forbidden(
+                        token,
+                        self.http
+                            .request(method, url)
+                            .header("Depth", "0")
+                            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                            .body(sharing::PRINCIPAL_PROPFIND),
+                    )
+                    .await?;
+                if response.status == StatusCode::MULTI_STATUS {
+                    sharing::parse_principal_lookup(&String::from_utf8_lossy(&response.body))
+                } else {
+                    PrincipalLookup::Unavailable(format!("HTTP {}", response.status.as_u16()))
+                }
+            }
+            None => PrincipalLookup::Unavailable("no address given".to_owned()),
+        };
+        match lookup {
+            PrincipalLookup::Found {
+                principal_url,
+                user_type,
+            } => {
+                let resolved = principal_url
+                    .as_deref()
+                    .and_then(|href| sharing::normalize_href(href, &self.base_url))
+                    .ok_or_else(|| {
+                        CardDavError::ShareRefused(
+                            "the grantee's principal has no principal-URL".to_owned(),
+                        )
+                    })?;
+                if user_type.as_deref() != Some("INDIVIDUAL") {
+                    return Err(CardDavError::ShareRefused(format!(
+                        "{resolved} is a {} principal; only individuals are shared with",
+                        user_type.as_deref().unwrap_or("untyped")
+                    )));
+                }
+                if let Some(given) = &grantee.href
+                    && given != &resolved
+                {
+                    return Err(CardDavError::ShareRefused(format!(
+                        "the address resolves to {resolved}, not {given}"
+                    )));
+                }
+                Ok(resolved)
+            }
+            PrincipalLookup::Unavailable(status) => grantee.href.clone().ok_or_else(|| {
+                CardDavError::ShareRefused(format!(
+                    "cannot confirm whose principal the address names (Stalwart answered \
+                     {status}). Pass principal_href from the grantee's whoami so the read-back \
+                     can be checked"
+                ))
+            }),
+        }
     }
 
     pub async fn list_contacts(
@@ -489,6 +732,26 @@ impl CardDavClient {
         token: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<DavHttpResponse, CardDavError> {
+        self.send_inner(token, request, true).await
+    }
+
+    /// As `send`, but a 403 comes back as a response: for `ACL` and a
+    /// principal lookup, a 403 is a refusal with a reason in the body, not an
+    /// expired bearer.
+    async fn send_keep_forbidden(
+        &self,
+        token: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<DavHttpResponse, CardDavError> {
+        self.send_inner(token, request, false).await
+    }
+
+    async fn send_inner(
+        &self,
+        token: &str,
+        request: reqwest::RequestBuilder,
+        forbidden_is_auth: bool,
+    ) -> Result<DavHttpResponse, CardDavError> {
         let response = request.bearer_auth(token).send().await?;
         let status = response.status();
         let etag = response
@@ -502,7 +765,9 @@ impl CardDavClient {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        if status == StatusCode::UNAUTHORIZED
+            || (forbidden_is_auth && status == StatusCode::FORBIDDEN)
+        {
             let snippet = read_prefix(response, ERROR_SNIPPET_BYTES).await;
             warn!(
                 status = status.as_u16(),
@@ -640,6 +905,10 @@ struct ParsedDavResponse {
     address_data: Option<String>,
     current_user_principal: Option<String>,
     addressbook_home: Option<String>,
+    /// Every href under `addressbook-home-set`, one entry each. Text is
+    /// gathered in `addressbook_home` and moved here at each `</href>`, so
+    /// two hrefs are never concatenated into one string.
+    addressbook_homes: Vec<String>,
     is_addressbook: bool,
 }
 
@@ -721,6 +990,16 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError>
             }
             Ok(Event::End(event)) => {
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
+                if name == "href"
+                    && matches!(capture, Some(Capture::AddressbookHome))
+                    && let Some(item) = current.as_mut()
+                    && let Some(home) = item.addressbook_home.take()
+                {
+                    let home = home.trim();
+                    if !home.is_empty() {
+                        item.addressbook_homes.push(home.to_owned());
+                    }
+                }
                 if matches!(
                     name.as_str(),
                     "href" | "displayname" | "getctag" | "getetag" | "address-data"
@@ -779,6 +1058,7 @@ fn append_capture(item: &mut ParsedDavResponse, capture: Capture, text: &str) {
 }
 
 fn trim_parsed_response(item: &mut ParsedDavResponse) {
+    item.addressbook_home = item.addressbook_homes.first().cloned();
     for value in [
         &mut item.href,
         &mut item.display_name,
@@ -982,6 +1262,7 @@ mod tests {
         let discovery = DavDiscovery {
             principal_href: "/principals/user/".to_owned(),
             addressbook_home_href: "/dav/card/user/".to_owned(),
+            addressbook_home_hrefs: vec!["/dav/card/user/".to_owned()],
         };
         for index in 0..(DISCOVERY_CAP + 10) {
             let mut key = [0_u8; 32];
@@ -989,5 +1270,358 @@ mod tests {
             client.discovery_insert(key, &discovery);
         }
         assert_eq!(client.discoveries.read().unwrap().len(), DISCOVERY_CAP);
+    }
+}
+
+/// `share_collection`, shared-book listing and multi-href home sets against a
+/// mock Stalwart.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod share_tests {
+    use super::*;
+    use wiremock::matchers::{body_string, header, method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const TOKEN: &str = "julian-bearer";
+    const COLLECTION: &str = "/dav/card/julian/family/";
+    const EMAIL: &str = "lucy@example.org";
+    const LUCY: &str = "/dav/pal/lucy/";
+
+    fn ace(principal: &str, privileges: &[&str]) -> String {
+        let privileges = privileges
+            .iter()
+            .map(|p| format!("<D:privilege><D:{p}/></D:privilege>"))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "<D:ace><D:principal><D:href>{principal}</D:href></D:principal><D:grant>{privileges}</D:grant></D:ace>"
+        )
+    }
+
+    fn lucy_read() -> String {
+        ace(LUCY, &["read", "read-current-user-privilege-set"])
+    }
+
+    fn collection_xml(aces: &str) -> String {
+        format!(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:B="urn:ietf:params:xml:ns:carddav"><D:response><D:href>{COLLECTION}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><B:addressbook/></D:resourcetype><D:owner><D:href>/dav/pal/julian/</D:href></D:owner><D:acl>{aces}</D:acl></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+        )
+    }
+
+    fn principal_xml(name: &str, user_type: &str) -> String {
+        format!(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/dav/pal/{EMAIL}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><D:principal/></D:resourcetype><D:principal-URL><D:href>/dav/pal/{name}/</D:href></D:principal-URL><A:calendar-user-type>{user_type}</A:calendar-user-type></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+        )
+    }
+
+    async fn mount_discovery(server: &MockServer, who: &str, homes: &[&str]) {
+        let homes = homes
+            .iter()
+            .map(|h| format!("<d:href>{h}</d:href>"))
+            .collect::<Vec<_>>()
+            .concat();
+        Mock::given(method("PROPFIND"))
+            .and(path("/.well-known/carddav"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/card/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/dav/pal/{who}/</d:href></d:current-user-principal></d:prop></d:propstat></d:response></d:multistatus>"#
+            )))
+            .mount(server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path(format!("/dav/pal/{who}/")))
+            .respond_with(ResponseTemplate::new(207).set_body_string(format!(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/dav/pal/{who}/</d:href><d:propstat><d:prop><card:addressbook-home-set>{homes}</card:addressbook-home-set></d:prop></d:propstat></d:response></d:multistatus>"#
+            )))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_collection(server: &MockServer, before: String, after: Option<String>) {
+        Mock::given(method("PROPFIND"))
+            .and(path(COLLECTION))
+            .respond_with(ResponseTemplate::new(207).set_body_string(before))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        if let Some(after) = after {
+            Mock::given(method("PROPFIND"))
+                .and(path(COLLECTION))
+                .respond_with(ResponseTemplate::new(207).set_body_string(after))
+                .with_priority(2)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn mount_principal(server: &MockServer, body: String) {
+        Mock::given(method("PROPFIND"))
+            .and(path(format!("/dav/pal/{EMAIL}/")))
+            .respond_with(ResponseTemplate::new(207).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_acl_ok(server: &MockServer) {
+        Mock::given(method("ACL"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    fn acl_bodies(requests: &[Request]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "ACL")
+            .map(|r| String::from_utf8(r.body.clone()).unwrap())
+            .collect()
+    }
+
+    async fn sent(server: &MockServer) -> Vec<String> {
+        acl_bodies(&server.received_requests().await.unwrap())
+    }
+
+    async fn share(
+        server: &MockServer,
+        principal: &str,
+        principal_href: Option<&str>,
+        rights: Option<Rights>,
+    ) -> Result<ShareOutcome, CardDavError> {
+        let client = CardDavClient::new(&server.uri(), None, 1024 * 1024).unwrap();
+        client
+            .share_collection(TOKEN, COLLECTION, principal, principal_href, rights)
+            .await
+    }
+
+    #[tokio::test]
+    async fn grant_on_an_empty_acl_sends_one_ace_and_verifies() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&lucy_read())),
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        Mock::given(method("ACL"))
+            .and(path(COLLECTION))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .and(body_string(sharing::acl_body(Some((EMAIL, Rights::Read)))))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let outcome = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.acl[0].principal, LUCY);
+        assert_eq!(outcome.acl[0].rights, "read");
+    }
+
+    #[tokio::test]
+    async fn unrelated_ace_refuses_before_any_write() {
+        for desired in [Some(Rights::Read), Some(Rights::ReadWrite), None] {
+            let server = MockServer::start().await;
+            mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+            mount_collection(
+                &server,
+                collection_xml(&format!(
+                    "{}{}",
+                    lucy_read(),
+                    ace("/dav/pal/bob/", &["read"])
+                )),
+                None,
+            )
+            .await;
+            mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+            mount_acl_ok(&server).await;
+            let error = share(&server, EMAIL, None, desired).await.unwrap_err();
+            assert!(
+                matches!(&error, CardDavError::ShareRefused(m) if m.contains("/dav/pal/bob/")),
+                "{error}"
+            );
+            assert!(sent(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_ace_in_the_readback_fails_without_cleanup() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&format!(
+                "{}{}",
+                lucy_read(),
+                ace("/dav/pal/bob/", &["read"])
+            ))),
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CardDavError::ShareMismatch(m) if m.contains("/dav/pal/bob/")),
+            "{error}"
+        );
+        assert_eq!(sent(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_owner_and_calendar_collections_are_refused() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "lucy", &["/dav/card/lucy/"]).await;
+        mount_collection(&server, collection_xml(""), None).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, "bob@example.org", None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CardDavError::ShareRefused(m) if m.contains("only the owner")),
+            "{error}"
+        );
+
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml("").replace("<B:addressbook/>", ""),
+            None,
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CardDavError::ShareRefused(m) if m.contains("not an address book")),
+            "{error}"
+        );
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_and_refusal_reporting() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(&lucy_read()),
+            Some(collection_xml("")),
+        )
+        .await;
+        mount_acl_ok(&server).await;
+        let outcome = share(&server, LUCY, None, None).await.unwrap();
+        assert!(outcome.acl.is_empty());
+        assert_eq!(sent(&server).await, vec![sharing::acl_body(None)]);
+
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/card/julian/"]).await;
+        mount_collection(&server, collection_xml(""), None).await;
+        mount_principal(&server, principal_xml("lucy", "GROUP")).await;
+        mount_acl_ok(&server).await;
+        assert!(matches!(
+            share(&server, EMAIL, None, Some(Rights::Read)).await,
+            Err(CardDavError::ShareRefused(_))
+        ));
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[test]
+    fn several_home_set_hrefs_stay_separate() {
+        // Before this, `append_capture` concatenated them into
+        // "/dav/card/lucy//dav/card/julian/".
+        let xml = br#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/dav/pal/lucy/</d:href><d:propstat><d:prop><card:addressbook-home-set><d:href>/dav/card/lucy/</d:href><d:href> /dav/card/julian/ </d:href></card:addressbook-home-set></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            parsed[0].addressbook_homes,
+            vec!["/dav/card/lucy/", "/dav/card/julian/"]
+        );
+        assert_eq!(
+            parsed[0].addressbook_home.as_deref(),
+            Some("/dav/card/lucy/")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_address_books_reports_owner_rights_and_reads_every_home() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "lucy", &["/dav/card/lucy/", "/dav/card/julian/"]).await;
+        let item = |href: &str, name: &str, owner: &str, privileges: &[&str]| {
+            let privileges = privileges
+                .iter()
+                .map(|p| format!("<d:privilege><d:{p}/></d:privilege>"))
+                .collect::<Vec<_>>()
+                .concat();
+            format!(
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:displayname>{name}</d:displayname><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><d:owner><d:href>{owner}</d:href></d:owner><d:current-user-privilege-set>{privileges}</d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        let wrap = |items: String| {
+            format!(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">{items}</d:multistatus>"#
+            )
+        };
+        let family = item(
+            "/dav/card/julian/family/",
+            "Family",
+            "/dav/pal/julian/",
+            &["read", "read-current-user-privilege-set"],
+        );
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/card/lucy/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(wrap(format!(
+                "{}{}",
+                item(
+                    "/dav/card/lucy/default/",
+                    "Lucy",
+                    "/dav/pal/lucy/",
+                    &["all", "read", "write"]
+                ),
+                family
+            ))))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/card/julian/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(wrap(format!(
+                "{}{}",
+                family,
+                // Listed only under the second home, as with assisted discovery off.
+                item(
+                    "/dav/card/julian/work/",
+                    "Work",
+                    "/dav/pal/julian/",
+                    &[
+                        "read",
+                        "read-current-user-privilege-set",
+                        "write",
+                        "write-content",
+                        "write-properties"
+                    ]
+                )
+            ))))
+            .mount(&server)
+            .await;
+        let client = CardDavClient::new(&server.uri(), None, 1024 * 1024).unwrap();
+        let books = client.list_address_books(TOKEN).await.unwrap();
+        let summary: Vec<(&str, &str, bool)> = books
+            .iter()
+            .map(|b| (b.href.as_str(), b.rights, b.shared))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/dav/card/lucy/default/", "owner", false),
+                ("/dav/card/julian/family/", "read", true),
+                ("/dav/card/julian/work/", "read-write", true),
+            ]
+        );
     }
 }

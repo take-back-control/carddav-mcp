@@ -17,6 +17,10 @@ The public MCP endpoint is `https://your-host.example/mcp`.
 - `create_contact`
 - `update_contact`
 - `delete_contact`
+- `share_collection` (owner only; see [docs/sharing.md](docs/sharing.md))
+
+`list_address_books` includes address books shared with the caller, each with
+`owner`, `rights` and `shared`.
 
 Read and write tools carry MCP annotations so compatible clients can distinguish
 read-only, destructive, and idempotent operations.
