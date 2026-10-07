@@ -3,3 +3,10 @@
 # is confined to the OpenSSL QUIC server path, which this process cannot reach.
 # No fixed Debian package exists as of 2026-08-19. Reassess by 2026-09-30.
 CVE-2026-14456
+
+# CVE-2026-84782 (libssl3 3.0.20-1~deb12u2) is an information disclosure via
+# DTLS handshake retransmission. Same argument as above: the binary links
+# neither libssl nor libcrypto (the build fails if it does) and never speaks
+# DTLS, so the vulnerable code is unreachable. Debian lists no fixed package as
+# of 2026-10-07. Reassess by 2026-11-07.
+CVE-2026-84782
