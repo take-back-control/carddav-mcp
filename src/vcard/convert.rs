@@ -50,6 +50,110 @@ pub fn convert(card: &VCard, target: Version) -> Result<VCard, VcardError> {
     })
 }
 
+/// Constructs in `card` that its own version does not define: a 4.0-only
+/// property or parameter in a 3.0 card, or the reverse (`TYPE=PREF` counts as
+/// 3.0-only, since RFC 6350 ranks with `PREF=n`), and a `BDAY` or
+/// `ANNIVERSARY` in the other version's date form. Extension properties are
+/// never foreign. A server that stores the
+/// parsed properties and renders whatever version a reader asks for produces
+/// exactly such cards, which is how a "VERSION:3.0 card carrying GENDER and
+/// PREF=1" is told apart from a vCard 3.0 card. Sorted and deduplicated.
+pub fn foreign(card: &VCard) -> Vec<String> {
+    let mut found = Vec::new();
+    for property in &card.properties {
+        found.extend(foreign_in(property, card.version));
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn foreign_in(property: &Property, version: Version) -> Vec<String> {
+    let name = property.name.to_ascii_uppercase();
+    if registry::lookup(&name).is_none() {
+        // An extension's parameters and value forms are its own syntax
+        // (Apple writes `X-ABDATE;TYPE=PREF` in both versions).
+        return Vec::new();
+    }
+    if !registry::defined_in(&name, version) {
+        return vec![name];
+    }
+    let mut found = Vec::new();
+    if date_form_is_foreign(property, version) {
+        found.push(format!("{name} (date form)"));
+    }
+    for param in &property.params {
+        let param_name = param.name.to_ascii_uppercase();
+        if !registry::param_defined_in(&param_name, version) {
+            found.push(format!("{param_name} on {name}"));
+        } else if version == Version::V4
+            && param.is("TYPE")
+            && param
+                .texts()
+                .any(|value| value.eq_ignore_ascii_case("PREF"))
+        {
+            found.push(format!("TYPE=PREF on {name}"));
+        }
+    }
+    found
+}
+
+/// RFC 6350 dates are basic (`19960415`, `--0415`); RFC 2426 dates are
+/// extended (`1996-04-15`, and Apple's `1604-04-15` with the omit-year
+/// marker). A `BDAY` or `ANNIVERSARY` this service can read as a date but
+/// which is written in the other version's form is foreign. Values that are
+/// not dates (`VALUE=text`) are left alone.
+fn date_form_is_foreign(property: &Property, version: Version) -> bool {
+    if !(property.is("BDAY") || property.is("ANNIVERSARY"))
+        || birthday::parse_property(property).is_none()
+    {
+        return false;
+    }
+    let value = property.value.trim();
+    let date_part = value.split_once(['T', 't']).map_or(value, |(date, _)| date);
+    let yearless = date_part.starts_with("--");
+    let dashed = date_part.trim_start_matches('-').contains('-');
+    match version {
+        Version::V4 => dashed,
+        Version::V3 => yearless || !dashed,
+    }
+}
+
+/// Bring every construct `foreign` lists into the card's own version and
+/// leave everything else exactly as it is. The foreign properties are
+/// converted together (so `PREF` ranks compare across them) and placed where
+/// the first of them stood; a card with nothing foreign comes back equal.
+/// Refuses, by name, what the version cannot hold.
+pub fn normalize(card: &VCard) -> Result<VCard, VcardError> {
+    let version = card.version;
+    let other = match version {
+        Version::V3 => Version::V4,
+        Version::V4 => Version::V3,
+    };
+    let mut groups = GroupAllocator::for_card(card);
+    let mut kept = Vec::with_capacity(card.properties.len());
+    let mut batch = Vec::new();
+    let mut at = None;
+    for property in &card.properties {
+        if foreign_in(property, version).is_empty() {
+            kept.push(property.clone());
+        } else {
+            at.get_or_insert(kept.len());
+            batch.push(property.clone());
+        }
+    }
+    if batch.is_empty() {
+        return Ok(card.clone());
+    }
+    let converted = convert_properties(batch, other, version, &mut groups)?;
+    let at = at.unwrap_or(kept.len());
+    kept.splice(at..at, converted);
+    Ok(VCard {
+        version,
+        properties: kept,
+    })
+}
+
 /// Convert a list of properties from one version to another. The list is
 /// converted as a unit because some rules pair properties (`SORT-STRING` with
 /// `N`, `LABEL` with `ADR`, an Apple date with its label).
@@ -587,7 +691,10 @@ fn v3_value(
             pending_mediatype = None;
         } else if let Some(media_type) = pending_mediatype.take() {
             property.set_param("TYPE", vec![subtype_for(&media_type).to_ascii_uppercase()]);
-            if property.param("VALUE").is_none() {
+            // A value that is not a `data:` URI is a reference, unless it is
+            // already inline base64 (a server's 3.0 rendering of 4.0 data
+            // keeps `MEDIATYPE` beside `ENCODING=b`).
+            if property.param("VALUE").is_none() && property.param("ENCODING").is_none() {
                 property.set_param("VALUE", vec!["uri".to_owned()]);
             }
         }
@@ -1001,6 +1108,169 @@ mod tests {
         assert_eq!(before.name, after.name);
         assert_eq!(before.note, after.note);
         assert!(back.find("X-UNKNOWN-EXTENSION").is_some());
+    }
+
+    /// What Stalwart hands a plain reader after a 4.0 card was PUT: the
+    /// VERSION line is the book default, the data is what was written.
+    const RENDERED_AS_THREE: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:fixture-rendered\r\nFN:Fixture Victor Four\r\nN:Four;Victor;;;\r\nEMAIL;TYPE=work;PREF=1:victor.work@example.test\r\nEMAIL;TYPE=home;PREF=2:victor.home@example.test\r\nANNIVERSARY:20100601\r\nPHOTO;MEDIATYPE=image/jpeg;ENCODING=b;TYPE=JPEG:/9j/4QC+\r\nX-UNKNOWN-EXTENSION;X-PARAM=1:keep me\r\nREV:20261010T112100Z\r\nEND:VCARD\r\n";
+
+    #[test]
+    fn foreign_lists_what_the_version_does_not_define() {
+        let rendered = VCard::parse(RENDERED_AS_THREE).unwrap();
+        assert_eq!(
+            foreign(&rendered),
+            vec![
+                "ANNIVERSARY".to_owned(),
+                "MEDIATYPE on PHOTO".to_owned(),
+                "PREF on EMAIL".to_owned()
+            ]
+        );
+        let mut lossy = rendered;
+        lossy.properties.push(Property::new("GENDER", "M"));
+        lossy.properties.push(Property::new("LANG", "en"));
+        assert!(foreign(&lossy).contains(&"GENDER".to_owned()));
+        assert!(foreign(&lossy).contains(&"LANG".to_owned()));
+
+        let apple_as_four =
+            VCard::parse(&fixtures::APPLE_V3.replace("VERSION:3.0", "VERSION:4.0")).unwrap();
+        let found = foreign(&apple_as_four);
+        assert!(
+            found.contains(&"TYPE=PREF on EMAIL".to_owned()),
+            "{found:?}"
+        );
+        assert!(found.contains(&"CHARSET on ADR".to_owned()), "{found:?}");
+        assert!(found.contains(&"ENCODING on PHOTO".to_owned()), "{found:?}");
+        assert!(found.contains(&"MAILER".to_owned()), "{found:?}");
+
+        assert!(found.contains(&"BDAY (date form)".to_owned()), "{found:?}");
+
+        assert_eq!(
+            foreign(&VCard::parse(fixtures::APPLE_V3).unwrap()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            foreign(&VCard::parse(fixtures::RFC_V4).unwrap()),
+            Vec::<String>::new()
+        );
+
+        // Date forms belong to a version; text values are left alone.
+        let basic_in_three = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:T\r\nBDAY:19900415\r\nANNIVERSARY;VALUE=text:circa 1990\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            foreign(&basic_in_three),
+            vec!["ANNIVERSARY", "BDAY (date form)"]
+        );
+        let normalized = normalize(
+            &VCard::parse("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:T\r\nBDAY:--0415\r\nEND:VCARD\r\n")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            normalized.find("BDAY").unwrap().value,
+            "1604-04-15",
+            "a year-less 4.0 date takes Apple's 3.0 form"
+        );
+        assert!(
+            normalized
+                .find("BDAY")
+                .unwrap()
+                .param(apple::OMIT_YEAR)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn normalize_leaves_a_clean_card_equal() {
+        for fixture in [fixtures::APPLE_V3, fixtures::RFC_V4] {
+            let card = VCard::parse(fixture).unwrap();
+            assert_eq!(normalize(&card).unwrap(), card);
+        }
+    }
+
+    #[test]
+    fn normalize_gives_a_three_rendering_of_four_data_its_apple_forms() {
+        let rendered = VCard::parse(RENDERED_AS_THREE).unwrap();
+        let normalized = normalize(&rendered).unwrap();
+        assert_eq!(normalized.version, Version::V3);
+        assert!(
+            foreign(&normalized).is_empty(),
+            "{:?}",
+            foreign(&normalized)
+        );
+        // Lowest PREF rank wins TYPE=PREF, compared across the batch.
+        let emails: Vec<&Property> = normalized.find_all("EMAIL").collect();
+        assert_eq!(emails.len(), 2);
+        assert!(emails[0].has_type("PREF") && emails[0].has_type("INTERNET"));
+        assert!(!emails[1].has_type("PREF"));
+        assert!(emails.iter().all(|email| email.param("PREF").is_none()));
+        // ANNIVERSARY becomes Apple's labelled date.
+        assert!(normalized.find("ANNIVERSARY").is_none());
+        let date = normalized.find(apple::DATE).unwrap();
+        assert_eq!(date.value, "2010-06-01");
+        assert_eq!(
+            normalized.group_label(date.group.as_deref()).as_deref(),
+            Some("Anniversary")
+        );
+        let label = normalized
+            .find_all(apple::LABEL)
+            .find(|label| label.group == date.group)
+            .unwrap();
+        assert_eq!(label.value, "_$!<Anniversary>!$_");
+        // Inline media keeps ENCODING=b and does not become a URI reference.
+        let photo = normalized.find("PHOTO").unwrap();
+        assert!(photo.param("MEDIATYPE").is_none());
+        assert!(photo.param("VALUE").is_none());
+        assert_eq!(photo.param_values("ENCODING"), vec!["b"]);
+        assert_eq!(photo.value, "/9j/4QC+");
+        // Everything that was not foreign is untouched and still in order.
+        let names: Vec<&str> = normalized
+            .properties
+            .iter()
+            .map(|property| property.name.as_str())
+            .collect();
+        assert_eq!(names[..3], ["UID", "FN", "N"]);
+        assert_eq!(names[names.len() - 2..], ["X-UNKNOWN-EXTENSION", "REV"]);
+        assert_eq!(
+            normalized.find("X-UNKNOWN-EXTENSION").unwrap().value,
+            "keep me"
+        );
+        assert_eq!(normalize(&normalized).unwrap(), normalized);
+    }
+
+    #[test]
+    fn normalize_refuses_lossy_constructs_by_name() {
+        let mut rendered = VCard::parse(RENDERED_AS_THREE).unwrap();
+        rendered.properties.push(Property::new("GENDER", "M"));
+        rendered.properties.push(Property::new("LANG", "en"));
+        let error = normalize(&rendered).unwrap_err();
+        assert!(
+            matches!(&error, VcardError::Unrepresentable { version: Version::V3, items } if items == "GENDER, LANG"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn normalize_gives_a_four_rendering_of_apple_data_its_rfc_forms() {
+        let rendered =
+            VCard::parse(&fixtures::APPLE_V3.replace("VERSION:3.0", "VERSION:4.0")).unwrap();
+        let normalized = normalize(&rendered).unwrap();
+        assert!(
+            foreign(&normalized).is_empty(),
+            "{:?}",
+            foreign(&normalized)
+        );
+        let email = normalized.find("EMAIL").unwrap();
+        assert_eq!(email.param_values("PREF"), vec!["1"]);
+        assert!(!email.has_type("INTERNET"));
+        assert!(normalized.find("ADR").unwrap().param("CHARSET").is_none());
+        let photo = normalized.find("PHOTO").unwrap();
+        assert!(photo.value.starts_with("data:image/jpeg;base64,"));
+        assert!(normalized.find("MAILER").is_none());
+        // Apple's X- properties are not foreign to 4.0 and stay as they are.
+        assert!(normalized.find(apple::DATE).is_some());
+        assert!(normalized.find(apple::RELATED_NAMES).is_some());
     }
 
     #[test]

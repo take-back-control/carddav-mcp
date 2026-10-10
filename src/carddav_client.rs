@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::vcard::Version;
+
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 const DISCOVERY_CAP: usize = 256;
@@ -44,10 +46,25 @@ const LIST_ADDRESSBOOKS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </d:prop>
 </d:propfind>"#;
 
-const LIST_CONTACTS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+/// The `address-data` request element. With a version, RFC 6352 §10.4 asks
+/// the server to return each card in that vCard version; without one the
+/// server picks (Stalwart: its address-book default, 3.0 here).
+fn address_data_element(version: Option<Version>) -> String {
+    version.map_or_else(
+        || "<card:address-data/>".to_owned(),
+        |version| format!(r#"<card:address-data content-type="text/vcard" version="{version}"/>"#),
+    )
+}
+
+fn list_contacts_body(version: Option<Version>) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
-  <d:prop><d:getetag/><card:address-data/></d:prop>
-</card:addressbook-query>"#;
+  <d:prop><d:getetag/>{}</d:prop>
+</card:addressbook-query>"#,
+        address_data_element(version)
+    )
+}
 
 #[derive(Debug, Error)]
 pub enum CardDavError {
@@ -256,20 +273,26 @@ impl CardDavClient {
         Ok(books)
     }
 
+    /// List every card in an address book, rendered in `version` when one is
+    /// given (see [`address_data_element`]).
     pub async fn list_contacts(
         &self,
         token: &str,
         addressbook_href: &str,
+        version: Option<Version>,
     ) -> Result<Vec<DavContact>, CardDavError> {
-        self.query_contacts(token, addressbook_href, LIST_CONTACTS_BODY)
+        self.query_contacts(token, addressbook_href, &list_contacts_body(version))
             .await
     }
 
+    /// Search an address book, rendering matches in `version` when one is
+    /// given.
     pub async fn search_contacts(
         &self,
         token: &str,
         addressbook_href: &str,
         query: &str,
+        version: Option<Version>,
     ) -> Result<Vec<DavContact>, CardDavError> {
         if query.trim().is_empty() {
             return Err(CardDavError::InvalidData(
@@ -282,10 +305,11 @@ impl CardDavClient {
             ));
         }
         let escaped = escape_xml(query);
+        let address_data = address_data_element(version);
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
-  <d:prop><d:getetag/><card:address-data/></d:prop>
+  <d:prop><d:getetag/>{address_data}</d:prop>
   <card:filter test="anyof">
     <card:prop-filter name="FN"><card:text-match collation="i;unicode-casemap" match-type="contains">{escaped}</card:text-match></card:prop-filter>
     <card:prop-filter name="N"><card:text-match collation="i;unicode-casemap" match-type="contains">{escaped}</card:text-match></card:prop-filter>
@@ -334,19 +358,23 @@ impl CardDavClient {
         Ok(contacts)
     }
 
+    /// Fetch one card. With a version, the request says `Accept: text/vcard;
+    /// version=X`, which a server that renders stored data per request
+    /// (Stalwart) honours; without one the server's default rendering is
+    /// returned, which is what every client that does not ask gets.
     pub async fn get_contact(
         &self,
         token: &str,
         contact_href: &str,
+        version: Option<Version>,
     ) -> Result<DavContact, CardDavError> {
         let url = self.resolve_href(contact_href)?;
+        let accept = version.map_or_else(
+            || "text/vcard, text/x-vcard".to_owned(),
+            |version| format!("text/vcard; version={version}"),
+        );
         let response = self
-            .send(
-                token,
-                self.http
-                    .get(url)
-                    .header(ACCEPT, "text/vcard, text/x-vcard"),
-            )
+            .send(token, self.http.get(url).header(ACCEPT, accept))
             .await?;
         match response.status {
             StatusCode::OK => {}
@@ -811,7 +839,7 @@ fn href_tail(href: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn escape_xml(value: &str) -> String {
+pub fn escape_xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

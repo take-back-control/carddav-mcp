@@ -26,7 +26,7 @@ Three interfaces sit on top of one lossless model (`src/vcard/mod.rs`):
 | `organization`, `organization_units` | that part of `ORG` only; `organization: null` removes `ORG` |
 | `set_properties` | every stored instance of each listed name replaced by the listed ones; rendered as RFC 6350 and converted to the card's version like a typed field (`PREF=1` becomes `TYPE=PREF` on 3.0, `GENDER` is refused), 3.0-only names written as given on a 3.0 card. Replacement is keyed on the name the caller wrote, with the same stored aliases a typed field owns (`RELATED` also replaces `X-ABRELATEDNAMES`, `ANNIVERSARY` the Anniversary-labelled `X-ABDATE`, `KIND`/`MEMBER` their `X-ADDRESSBOOKSERVER-` forms, `ADR` its `X-ABADR`); companions the conversion produces ride along and never replace anything. `FN` may not be empty, sizes are capped as for typed fields, embedded media must be base64 |
 | `remove_properties` | every instance of each listed name removed |
-| `version` | convert the card first (removals run before the conversion) |
+| `version` | work in that version: the card is read in the version its data is in, converted when that differs (removals run before the conversion), and read back in the requested version after the write; see *Versions* |
 
 Removing a grouped property (`item1.EMAIL`) also removes `item1.X-ABLabel` and
 `item1.X-ABADR` when nothing else is left in `item1`. A dangling label the
@@ -39,17 +39,52 @@ call is a conflict and the call is refused before anything is fetched.
 
 ## Versions
 
-Create writes vCard 3.0 unless `version: "4.0"` is given. Update keeps the
-stored version unless `version` asks for a conversion. Typed input is rendered
-as RFC 6350 properties and then converted with the same rules as a whole-card
-conversion, so a 3.0 card asked for a 4.0-only field (`gender`, `languages`)
-is refused by name rather than silently losing it.
+Create writes vCard 3.0 unless `version: "4.0"` is given. Update works in the
+version the card's data is in unless `version` asks for another, in which
+case the card is converted. Typed input is rendered as RFC 6350 properties and
+then converted with the same rules as a whole-card conversion, so a 3.0 card
+asked for a 4.0-only field (`gender`, `languages`) is refused by name rather
+than silently losing it.
 
 Conversion refuses, by name, anything the target cannot hold; the error lists
 every offender so one `remove_properties` fixes the call. The only lossy rule
 is parameter ranking: RFC 6350 `PREF=n` ranks every instance and RFC 2426
 marks one, so the lowest rank per property becomes `TYPE=PREF` and the others
 are dropped.
+
+### What the server stores
+
+Stalwart stores a card's parsed properties, not its bytes, and renders the
+VERSION a reader asks for: `Accept: text/vcard; version=4.0` on a GET, or
+`<address-data version="4.0"/>` in a REPORT; readers that do not ask get the
+address book's default (3.0 here). Rendering adapts syntax (`data:` URI versus
+`ENCODING=b`, RFC 6868 carets, `CHARSET`, date forms) and nothing else, so a
+card written as 4.0 and read without asking is a `VERSION:3.0` card carrying
+`GENDER`, `PREF=1` and `ANNIVERSARY`. The VERSION line of such a read says
+nothing about the data; `vcard::convert::foreign` lists what in a card its
+own VERSION does not define, and `normalize` converts those constructs to the
+version's own forms (or refuses the lossy ones by name) while leaving every
+other property untouched. Extension (`X-`) properties are never foreign.
+
+Every write therefore:
+
+1. reads the card in the version its data is in (the default rendering; when
+   that carries foreign constructs, the other version's rendering, if clean);
+2. converts when another version is requested, applies the patch, normalizes;
+3. PUTs, then reads the card back **in the version written** and reports that
+   readback (`contact`, `vcard`, `version`, `etag`). If the server does not
+   serve it in that version, or serves it with foreign constructs, or with
+   another UID, the write is undone (a new card is deleted; an updated card
+   gets its previous rendering PUT back under the new `ETag`) and the call
+   fails saying what the server did;
+4. after a 4.0 write, also reads the 3.0 rendering and, when it carries
+   foreign constructs, says so in `warnings`: this is what Apple Contacts and
+   every reader that does not ask for 4.0 receive. A server that keeps the
+   version answers the 3.0 request with 4.0 and produces no warning.
+
+`list_contacts` and `search_contacts` take the same optional `version` and
+return the server's rendering in it; without one they return the default
+rendering, which is what other clients see.
 
 ## RFC 6350 §6 properties
 

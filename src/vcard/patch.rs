@@ -39,8 +39,17 @@ pub fn create(
     Ok(card)
 }
 
-/// Apply `patch` to `card`, converting the version first when asked.
+/// Apply `patch` to `card`, converting the version first when asked and
+/// normalizing constructs foreign to the card's version last.
 pub fn apply(card: &mut VCard, patch: &ContactPatch, now: DateTime<Utc>) -> Result<(), VcardError> {
+    // Work on a copy: a refusal anywhere leaves `card` exactly as it was.
+    let mut work = card.clone();
+    apply_to(&mut work, patch, now)?;
+    *card = work;
+    Ok(())
+}
+
+fn apply_to(card: &mut VCard, patch: &ContactPatch, now: DateTime<Utc>) -> Result<(), VcardError> {
     typed::validate(patch, false)?;
     let mut touched_groups: Vec<String> = Vec::new();
     // Removals first, so one call can drop the properties a target version
@@ -64,6 +73,12 @@ pub fn apply(card: &mut VCard, patch: &ContactPatch, now: DateTime<Utc>) -> Resu
     apply_structured(card, patch, &mut ctx)?;
     let Context { mut touched, .. } = ctx;
     drop_orphaned_companions(card, &touched);
+    // A server that renders stored data in whichever version a reader asks
+    // for hands back cards whose VERSION line says one thing and whose
+    // properties say another. Whatever version this card is being written
+    // in, every construct the version does not define is converted to the
+    // form it does define, or refused by name; nothing else is touched.
+    *card = convert::normalize(card)?;
     let rev = Property::new("REV", now.format("%Y%m%dT%H%M%SZ").to_string());
     replace(card, &["REV"], vec![rev], &mut touched);
     Ok(())
@@ -834,6 +849,77 @@ mod tests {
             })
             .map(ToOwned::to_owned)
             .collect()
+    }
+
+    /// Stalwart's default rendering of a card whose data was written as 4.0:
+    /// the VERSION line says 3.0, the properties say 4.0.
+    const RENDERED_AS_THREE: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:fixture-rendered\r\nFN:Fixture Victor Four\r\nN:Four;Victor;;;\r\nEMAIL;TYPE=work;PREF=1:victor.work@example.test\r\nANNIVERSARY:20100601\r\nGENDER:M\r\nLANG;PREF=1:en\r\nX-UNKNOWN-EXTENSION;X-PARAM=1:keep me\r\nREV:20261010T112100Z\r\nEND:VCARD\r\n";
+
+    #[test]
+    fn asking_for_3_0_on_a_card_already_rendered_as_3_0_still_normalizes_it() {
+        // Lucy's second live finding: `version: "3.0"` on a card the server
+        // already rendered as 3.0 used to be a no-op and left ANNIVERSARY and
+        // PREF=1 in place. GENDER and LANG have no 3.0 form, so the
+        // conversion is refused by name until they are cleared.
+        let mut card = VCard::parse(RENDERED_AS_THREE).unwrap();
+        let error = apply(&mut card, &patch_json(r#"{"version": "3.0"}"#), now()).unwrap_err();
+        assert!(error.to_string().contains("GENDER, LANG"), "{error}");
+
+        let mut card = VCard::parse(RENDERED_AS_THREE).unwrap();
+        apply(
+            &mut card,
+            &patch_json(r#"{"version": "3.0", "gender": null, "languages": null}"#),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(card.version, Version::V3);
+        assert!(
+            convert::foreign(&card).is_empty(),
+            "{:?}",
+            convert::foreign(&card)
+        );
+        assert!(card.find("ANNIVERSARY").is_none());
+        assert!(card.find(apple::DATE).is_some());
+        let email = card.find("EMAIL").unwrap();
+        assert!(email.has_type("PREF") && email.param("PREF").is_none());
+        assert_eq!(card.find("X-UNKNOWN-EXTENSION").unwrap().value, "keep me");
+    }
+
+    #[test]
+    fn a_partial_update_normalizes_foreign_constructs_or_refuses_before_writing() {
+        // Without `version`, the card is worked in the version it was
+        // rendered in. Its lossless foreign constructs are normalized, the
+        // lossy ones are refused by name, and the error leaves the card as
+        // it was.
+        let mut card = VCard::parse(RENDERED_AS_THREE).unwrap();
+        let before = card.clone();
+        let error = apply(&mut card, &patch_json(r#"{"note": "hello"}"#), now()).unwrap_err();
+        assert!(error.to_string().contains("GENDER, LANG"), "{error}");
+        assert_eq!(card, before);
+
+        let mut card = VCard::parse(RENDERED_AS_THREE).unwrap();
+        apply(
+            &mut card,
+            &patch_json(r#"{"note": "hello", "remove_properties": ["GENDER", "LANG"]}"#),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(convert::foreign(&card), Vec::<String>::new());
+        assert_eq!(card.text("NOTE").as_deref(), Some("hello"));
+
+        // Asking for 4.0 instead keeps everything: the card is converted to
+        // the version that defines its data.
+        let mut card = VCard::parse(RENDERED_AS_THREE).unwrap();
+        apply(
+            &mut card,
+            &patch_json(r#"{"version": "4.0", "note": "hello"}"#),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(card.version, Version::V4);
+        assert_eq!(convert::foreign(&card), Vec::<String>::new());
+        assert_eq!(card.find("GENDER").unwrap().value, "M");
+        assert_eq!(card.find("EMAIL").unwrap().param_values("PREF"), vec!["1"]);
     }
 
     #[test]
