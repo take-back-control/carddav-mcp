@@ -9,6 +9,9 @@
 
 use chrono::{Datelike as _, NaiveDate};
 
+use crate::vcard::registry::apple;
+use crate::vcard::{Property, Version};
+
 /// A `BDAY` reduced to the parts a reminder needs.
 ///
 /// `year` is optional because vCard 4.0 permits an omitted year (`--MM-DD`),
@@ -78,6 +81,96 @@ pub fn parse_bday(value: &str) -> Option<Birthday> {
         day,
         year,
     })
+}
+
+impl Birthday {
+    /// `YYYY-MM-DD`, or `--MM-DD` when no year is recorded: the forms the
+    /// tools accept as input, so a value read back equals the value written.
+    #[must_use]
+    pub fn normalized(&self) -> String {
+        self.year.map_or_else(
+            || format!("--{:02}-{:02}", self.month, self.day),
+            |year| format!("{year:04}-{:02}-{:02}", self.month, self.day),
+        )
+    }
+
+    /// The stored form for a vCard version, with the parameter the form
+    /// needs. RFC 6350 dates are basic ISO 8601 (`19960415`, `--0415`). RFC
+    /// 2426 has no year-less date, so vCard 3.0 uses Apple's omit-year marker:
+    /// `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15`, which every Apple client and
+    /// this server read as a birthday with an unknown year.
+    #[must_use]
+    pub fn vcard_value(&self, version: Version) -> (String, Option<(&'static str, &'static str)>) {
+        match (version, self.year) {
+            (Version::V4, Some(year)) => {
+                (format!("{year:04}{:02}{:02}", self.month, self.day), None)
+            }
+            (Version::V4, None) => (format!("--{:02}{:02}", self.month, self.day), None),
+            (Version::V3, Some(year)) => {
+                (format!("{year:04}-{:02}-{:02}", self.month, self.day), None)
+            }
+            (Version::V3, None) => (
+                format!(
+                    "{}-{:02}-{:02}",
+                    apple::OMIT_YEAR_PLACEHOLDER,
+                    self.month,
+                    self.day
+                ),
+                Some((apple::OMIT_YEAR, apple::OMIT_YEAR_PLACEHOLDER)),
+            ),
+        }
+    }
+}
+
+/// Parse a date-bearing property (`BDAY`, `ANNIVERSARY`, `X-ABDATE`),
+/// honouring `X-APPLE-OMIT-YEAR` and skipping `VALUE=text`.
+#[must_use]
+pub fn parse_property(property: &Property) -> Option<Birthday> {
+    if property
+        .param_values("VALUE")
+        .first()
+        .is_some_and(|value| value.eq_ignore_ascii_case("text"))
+    {
+        return None;
+    }
+    let mut parsed = parse_bday(&property.value)?;
+    let omitted = property.param_values(apple::OMIT_YEAR);
+    if let Some(placeholder) = omitted.first()
+        && parsed
+            .year
+            .is_some_and(|year| placeholder.trim().parse::<i32>().ok() == Some(year))
+    {
+        parsed.year = None;
+    }
+    Some(parsed)
+}
+
+/// Strictly parse caller input: exactly `YYYY-MM-DD` or `--MM-DD`, and a real
+/// date. Unlike [`parse_bday`], which reads leniently because a stored card is
+/// not a fault, this rejects anything else, because an input the caller meant
+/// differently would otherwise be stored confidently wrong.
+pub fn parse_input(value: &str) -> Result<Birthday, String> {
+    let raw = value.trim();
+    let shape_ok = match raw.len() {
+        10 => {
+            raw.as_bytes()[4] == b'-'
+                && raw.as_bytes()[7] == b'-'
+                && raw
+                    .char_indices()
+                    .all(|(index, c)| matches!(index, 4 | 7) || c.is_ascii_digit())
+        }
+        7 => {
+            raw.starts_with("--")
+                && raw.as_bytes()[4] == b'-'
+                && raw[2..4].chars().all(|c| c.is_ascii_digit())
+                && raw[5..7].chars().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(format!("must be YYYY-MM-DD or --MM-DD, got {raw:?}"));
+    }
+    parse_bday(raw).ok_or_else(|| format!("{raw:?} is not a real calendar date"))
 }
 
 /// Days from `today` to the next occurrence of this birthday, with today
@@ -301,6 +394,52 @@ mod tests {
             within_window(&parse_bday("--08-29").unwrap(), today, 0),
             Some(0)
         );
+    }
+
+    #[test]
+    fn apple_omit_year_reads_as_no_year_and_round_trips_per_version() {
+        let mut property = Property::new("BDAY", "1604-04-15");
+        property.set_param(apple::OMIT_YEAR, vec!["1604".to_owned()]);
+        let parsed = parse_property(&property).unwrap();
+        assert_eq!(parsed.year, None);
+        assert_eq!(parsed.normalized(), "--04-15");
+        assert_eq!(parsed.vcard_value(Version::V4), ("--0415".to_owned(), None));
+        assert_eq!(
+            parsed.vcard_value(Version::V3),
+            ("1604-04-15".to_owned(), Some((apple::OMIT_YEAR, "1604")))
+        );
+        // Without the marker 1604 is a year like any other.
+        let plain = parse_property(&Property::new("BDAY", "1604-04-15")).unwrap();
+        assert_eq!(plain.year, Some(1604));
+        // Free text is not a date, whatever it looks like.
+        let mut text = Property::new("BDAY", "19960415");
+        text.set_param("VALUE", vec!["text".to_owned()]);
+        assert!(parse_property(&text).is_none());
+        let with_year = parse_input("1996-04-15").unwrap();
+        assert_eq!(
+            with_year.vcard_value(Version::V4),
+            ("19960415".to_owned(), None)
+        );
+        assert_eq!(
+            with_year.vcard_value(Version::V3),
+            ("1996-04-15".to_owned(), None)
+        );
+        assert_eq!(with_year.normalized(), "1996-04-15");
+    }
+
+    #[test]
+    fn input_parsing_is_strict_where_card_parsing_is_lenient() {
+        assert!(parse_bday("19960415").is_some());
+        assert!(parse_input("19960415").is_err());
+        assert!(parse_input("--0415").is_err());
+        assert!(parse_input("1996-4-15").is_err());
+        assert!(parse_input("1996-04-15T00:00:00Z").is_err());
+        assert!(parse_input("1996-02-30").is_err());
+        assert!(parse_input("--02-30").is_err());
+        assert!(parse_input("1997-02-29").is_err());
+        assert!(parse_input("--13-01").is_err());
+        assert!(parse_input(" 1996-04-15 ").is_ok());
+        assert_eq!(parse_input("--02-29").unwrap().normalized(), "--02-29");
     }
 
     #[test]

@@ -1,0 +1,159 @@
+# vCard inventory
+
+Field-by-field account of how `carddav-mcp` handles every property and
+parameter of vCard 4.0 (RFC 6350) and vCard 3.0 (RFC 2426), plus the Apple
+`X-` properties the cards on this deployment carry. The code form of this
+table is `src/vcard/registry.rs`; the two must change together.
+
+Three interfaces sit on top of one lossless model (`src/vcard/mod.rs`):
+
+- **Typed fields** on `create_contact` / `update_contact` input and on every
+  contact returned by `list_contacts` / `search_contacts`. Each typed field
+  owns exactly one property name (two where Apple spells it differently).
+- **`properties`** on every returned contact: the whole card, in order, with
+  parameters and decoded values. `set_properties` / `remove_properties` on
+  input write any property by name, including extensions.
+- **`vcard`** on every returned contact: the raw text as stored.
+
+## Patch semantics
+
+| Input | Effect on the stored card |
+| --- | --- |
+| field omitted | property untouched, byte for byte (folding and line ends aside) |
+| field `null`, or `""` / `[]` | every instance of the owned property removed |
+| field set | every instance of the owned property replaced, at the position of the first one |
+| `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes` | that component of `N` only; other components kept |
+| `organization`, `organization_units` | that part of `ORG` only; `organization: null` removes `ORG` |
+| `set_properties` | every stored instance of each listed name replaced by the listed ones |
+| `remove_properties` | every instance of each listed name removed |
+| `version` | convert the card first (removals run before the conversion) |
+
+Removing a grouped property (`item1.EMAIL`) also removes `item1.X-ABLabel` and
+`item1.X-ABADR` when nothing else is left in `item1`. A dangling label the
+card already had in a group the patch never touched is left alone.
+
+`REV` is set to the write time on every create and update. `PRODID` and `UID`
+are written on create and never changed. A typed field and a
+`set_properties`/`remove_properties` entry naming the same property in one
+call is a conflict and the call is refused before anything is fetched.
+
+## Versions
+
+Create writes vCard 3.0 unless `version: "4.0"` is given. Update keeps the
+stored version unless `version` asks for a conversion. Typed input is rendered
+as RFC 6350 properties and then converted with the same rules as a whole-card
+conversion, so a 3.0 card asked for a 4.0-only field (`gender`, `languages`)
+is refused by name rather than silently losing it.
+
+Conversion refuses, by name, anything the target cannot hold; the error lists
+every offender so one `remove_properties` fixes the call. The only lossy rule
+is parameter ranking: RFC 6350 `PREF=n` ranks every instance and RFC 2426
+marks one, so the lowest rank per property becomes `TYPE=PREF` and the others
+are dropped.
+
+## RFC 6350 §6 properties
+
+Kind: **text** (escaped), **raw** (URI, date, base64; no escaping),
+**list** (comma separated), **structured** (semicolon components).
+Typed: the input/output field, or `properties` when there is none.
+
+| Property | Kind | Typed field | 3.0 form | Notes |
+| --- | --- | --- | --- | --- |
+| `BEGIN` / `END` | | | same | Never in `properties`. Nested `AGENT` cards are kept verbatim. |
+| `SOURCE` | raw | `properties` | same | |
+| `KIND` | text | `kind` | `X-ADDRESSBOOKSERVER-KIND` | Both spellings read as `kind`. |
+| `XML` | text | `properties` | **refused** | |
+| `FN` | text | `full_name` | same | Required on create; cannot be cleared. |
+| `N` | structured(5) | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes`; read also `name` | same | Always written on create (RFC 2426 requires it). `SORT-AS` ↔ `SORT-STRING`. |
+| `NICKNAME` | list | `nicknames` | same | |
+| `PHOTO` | raw | `photo` (`uri` or `data_base64` + `media_type`) | `ENCODING=b;TYPE=JPEG` ↔ `data:image/jpeg;base64,` | `MEDIATYPE` ↔ `TYPE`. Read reports `inline_bytes`, never the data; `vcard` and `properties` carry it. |
+| `BDAY` | raw | `birthday` (`YYYY-MM-DD` or `--MM-DD`) | `1996-04-15`; year-less as `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15` | 4.0 writes basic ISO `19960415` / `--0415`. Read normalizes both. `VALUE=text` is not a date. |
+| `ANNIVERSARY` | raw | `anniversary` | `itemN.X-ABDATE` + `itemN.X-ABLabel:_$!<Anniversary>!$_` | Only the Anniversary-labelled `X-ABDATE` is owned; other `X-ABDATE` stay. |
+| `GENDER` | structured(2) | `gender` (`sex`, `identity`) | **refused** | |
+| `ADR` | structured(7) | `addresses` | same | `LABEL` parameter ↔ grouped `LABEL` property. `country_code` is `X-ABADR`. `label` is `X-ABLabel`. |
+| `TEL` | raw | `phones` (`value`, `types`, `preferred`, `label`) | same | `PREF=1` ↔ `TYPE=PREF`. Values are written as given, no `tel:` is added. |
+| `EMAIL` | text | `emails` | `TYPE=INTERNET` added | `INTERNET` dropped on upgrade (RFC 2426 default). |
+| `IMPP` | raw | `impp` | same (RFC 4770) | |
+| `LANG` | raw | `languages` | **refused** | `PREF=n` is the list order. |
+| `TZ` | raw | `properties` | `-05:00` ↔ `VALUE=utc-offset:-0500` | Text zones get `VALUE=text` in 3.0. |
+| `GEO` | raw (4.0) / structured(2) (3.0) | `properties` | `lat;lon` ↔ `geo:lat,lon` | |
+| `TITLE` | text | `title` | same | |
+| `ROLE` | text | `role` | same | |
+| `LOGO` | raw | `properties` | as `PHOTO` | |
+| `ORG` | structured(n) | `organization`, `organization_units` | same | `SORT-AS` on `ORG` is refused downgrading. |
+| `MEMBER` | raw | `properties` | `X-ADDRESSBOOKSERVER-MEMBER` | |
+| `RELATED` | raw / text | `related` (`value`, `types`, `label`, `uri`) | `itemN.X-ABRELATEDNAMES` + `itemN.X-ABLabel` | Text relations convert; URI relations are refused downgrading. Types ↔ Apple labels: parent, sibling, child, spouse, sweetheart (Partner), friend, co-worker/colleague, assistant, manager. |
+| `CATEGORIES` | list | `categories` | same | |
+| `NOTE` | text | `note` | same | |
+| `PRODID` | text | read only (`properties`) | same | `-//carddav-mcp//EN` on create. |
+| `REV` | raw | read `rev` | same | Set on every write. |
+| `SOUND` | raw | `properties` | as `PHOTO` | |
+| `UID` | raw | `uid` | same | Generated on create; must match on update. |
+| `CLIENTPIDMAP` | structured(2) | `properties` | **refused** | |
+| `URL` | raw | `urls` | same | |
+| `VERSION` | | `version` | | Written first. 2.1 and unknown versions are rejected on read. |
+| `KEY` | raw | `properties` | as `PHOTO` (`PGP` ↔ `application/pgp-keys`) | |
+| `FBURL`, `CALADRURI`, `CALURI` | raw | `properties` | same (RFC 2739) | |
+| `X-*` (any) | text | `properties` | same | Preserved verbatim in both directions. |
+
+## RFC 2426 §3 properties absent from RFC 6350
+
+| Property | Upgrade to 4.0 |
+| --- | --- |
+| `NAME`, `PROFILE`, `MAILER`, `CLASS`, `AGENT` | **refused** when non-empty; an empty instance (`MAILER:` on Apple exports) is dropped as carrying nothing |
+| `LABEL` | `LABEL` parameter on the `ADR` sharing its group; refused with no such `ADR` |
+| `SORT-STRING` | `SORT-AS` on `N`; refused with no `N` |
+
+## RFC 6350 §5 parameters
+
+| Parameter | 3.0 ↔ 4.0 |
+| --- | --- |
+| `LANGUAGE` | kept |
+| `VALUE` | kept; `VALUE=text` on a URI property decodes as text, `VALUE=uri` on a text property as raw |
+| `PREF` | 4.0 `PREF=1` ↔ 3.0 `TYPE=PREF`; lower ranks dropped downgrading (documented loss) |
+| `ALTID`, `PID` | **refused** downgrading |
+| `TYPE` | kept, case preserved; `PREF` and `INTERNET` members handled above; 2.1 bare tokens (`;HOME`) read as `TYPE=HOME` |
+| `MEDIATYPE` | ↔ `TYPE` on `PHOTO`/`LOGO`/`SOUND`/`KEY`; refused on any other property downgrading |
+| `CALSCALE` | `gregorian` dropped; anything else refused downgrading |
+| `SORT-AS` | on `N` ↔ `SORT-STRING`; on `ORG` refused downgrading |
+| `GEO`, `TZ` (parameters) | **refused** downgrading |
+| `LABEL` | on `ADR` ↔ grouped `LABEL` property |
+| 3.0 `ENCODING=b` | ↔ `data:` URI on media; any other encoding refused upgrading |
+| 3.0 `CHARSET` | dropped upgrading (UTF-8 is mandatory in both) |
+| 3.0 `CONTEXT` | **refused** upgrading |
+| RFC 6868 `^` escapes | decoded on read, encoded on write |
+| quoting | original quoting preserved; values containing `;` `,` `:` are quoted |
+
+## Apple extensions
+
+| Property | Handling |
+| --- | --- |
+| `itemN.X-ABLabel` | Read as `label` of the property sharing its group, built-in form `_$!<Spouse>!$_` decoded. Written when a typed entry carries `label`. Removed with the last property of its group. |
+| `itemN.X-ABADR` | `country_code` on `addresses`; written lower-case. Companion like `X-ABLabel`. |
+| `X-ABRELATEDNAMES` | `related` in 3.0 (see `RELATED`). |
+| `X-ABDATE` | `anniversary` when labelled Anniversary; otherwise `properties`. |
+| `X-APPLE-OMIT-YEAR=1604` | Year-less date in 3.0; read as no year, written for `--MM-DD` input. |
+| `X-ADDRESSBOOKSERVER-KIND`, `-MEMBER` | 3.0 forms of `KIND` and `MEMBER`. |
+| `X-SOCIALPROFILE`, `X-ABCROP-RECTANGLE`, `X-ADDRESSING-GRAMMAR`, `X-IMAGEHASH`, anything else | Preserved verbatim; parameters and quoting as read. |
+
+## Syntax
+
+- Unfolding accepts `CRLF` and bare `LF` (Stalwart serves bare `LF`), strips a
+  BOM, and skips empty lines. Parameters folded across a line break (Apple
+  does this on `PHOTO`) are unfolded before parsing.
+- Output is `CRLF` with 75-octet folding on UTF-8 boundaries.
+- Text values escape `\` `,` `;` and newlines; URI, date and base64 values are
+  written raw with line breaks stripped. Both block property injection through
+  any caller-supplied value, including parameter values and labels.
+- Property and group names are case-preserved and compared case-insensitively.
+
+## Limits
+
+| What | Limit |
+| --- | --- |
+| text field | 4 KiB; `note` 64 KiB |
+| values per list field | 64 |
+| embedded photo (base64) | 192 KiB |
+| `set_properties` / `remove_properties` entries | 128 each |
+| created card | 256 KiB |
+| update | may grow the stored card by at most 256 KiB |
