@@ -354,6 +354,14 @@ fn v3_anniversary(
     output: &mut Vec<Property>,
     refused: &mut Vec<String>,
 ) {
+    if property
+        .param_values("VALUE")
+        .first()
+        .is_some_and(|value| value.eq_ignore_ascii_case("text"))
+    {
+        refused.push("ANNIVERSARY (free-text value; an Apple date is a date)".to_owned());
+        return;
+    }
     if property.value.contains(['T', 't']) {
         refused.push("ANNIVERSARY (has a time part; Apple dates have none)".to_owned());
         return;
@@ -604,6 +612,14 @@ fn v3_value(
         property.remove_param("VALUE");
     }
     if name == "BDAY" {
+        if property
+            .param_values("VALUE")
+            .first()
+            .is_some_and(|value| value.eq_ignore_ascii_case("text"))
+        {
+            refused.push("BDAY (free-text value; a vCard 3.0 BDAY is a date)".to_owned());
+            return false;
+        }
         if property.value.contains(['T', 't']) {
             refused.push("BDAY (has a time part; vCard 3.0 dates have none)".to_owned());
             return false;

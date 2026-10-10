@@ -222,7 +222,19 @@ fn apply_attributes(
             replace(card, &["KIND", apple::KIND], Vec::new(), &mut ctx.touched);
         }
         Patch::Set(kind) => {
-            let property = Property::new("KIND", kind.trim().to_ascii_lowercase());
+            let kind = kind.trim().to_ascii_lowercase();
+            if ctx.version == Version::V3 && kind != "group" {
+                // A whole-card conversion drops `individual` as the default,
+                // but a caller writing it expects something stored, so the
+                // typed field says plainly that 3.0 has no such property.
+                return Err(VcardError::Unrepresentable {
+                    version: Version::V3,
+                    items: format!(
+                        "KIND:{kind} (vCard 3.0 cards carry only KIND:group, as X-ADDRESSBOOKSERVER-KIND)"
+                    ),
+                });
+            }
+            let property = Property::new("KIND", kind);
             let properties = convert_new(vec![property], ctx.version, &mut ctx.groups)?;
             replace(card, &["KIND", apple::KIND], properties, &mut ctx.touched);
         }
@@ -298,10 +310,16 @@ fn apply_structured(
     // converted like every typed field, so `PREF=1` becomes `TYPE=PREF` on a
     // 3.0 card and `GENDER` is refused by name; a 3.0-only property on a 3.0
     // card (`LABEL`, `SORT-STRING`) is written as given.
+    //
+    // Replacements are keyed on the name the caller wrote, never on what the
+    // conversion produced: `RELATED` on a 3.0 card becomes `X-ABRELATEDNAMES`
+    // plus an `X-ABLabel`, and keying on those would replace every label on
+    // the card. The companions ride along with their property instead.
     let mut by_name: Vec<(String, Vec<Property>)> = Vec::new();
     for view in &patch.set_properties {
-        let is_v3_only = ctx.version == Version::V3
-            && !registry::defined_in(&view.name.trim().to_ascii_uppercase(), Version::V4);
+        let input_name = view.name.trim().to_ascii_uppercase();
+        let is_v3_only =
+            ctx.version == Version::V3 && !registry::defined_in(&input_name, Version::V4);
         let properties = if is_v3_only {
             vec![view.to_property(Version::V3)?]
         } else {
@@ -311,16 +329,42 @@ fn apply_structured(
                 &mut ctx.groups,
             )?
         };
-        for property in properties {
-            let name = property.name.to_ascii_uppercase();
-            match by_name.iter_mut().find(|(existing, _)| *existing == name) {
-                Some((_, list)) => list.push(property),
-                None => by_name.push((name, vec![property])),
-            }
+        match by_name
+            .iter_mut()
+            .find(|(existing, _)| *existing == input_name)
+        {
+            Some((_, list)) => list.extend(properties),
+            None => by_name.push((input_name, properties)),
         }
     }
     for (name, properties) in by_name {
-        replace(card, &[name.as_str()], properties, &mut ctx.touched);
+        // The same stored names a typed field for that property would own.
+        match name.as_str() {
+            "ANNIVERSARY" => {
+                remove_anniversary(card, &mut ctx.touched);
+                insert_before_end(card, properties);
+            }
+            "RELATED" => replace(
+                card,
+                &["RELATED", apple::RELATED_NAMES],
+                properties,
+                &mut ctx.touched,
+            ),
+            "KIND" => replace(card, &["KIND", apple::KIND], properties, &mut ctx.touched),
+            "MEMBER" => replace(
+                card,
+                &["MEMBER", apple::MEMBER],
+                properties,
+                &mut ctx.touched,
+            ),
+            "ADR" => replace(
+                card,
+                &["ADR", apple::ADR_COUNTRY],
+                properties,
+                &mut ctx.touched,
+            ),
+            other => replace(card, &[other], properties, &mut ctx.touched),
+        }
     }
     for name in &patch.remove_properties {
         let name = name.trim().to_ascii_uppercase();
@@ -1193,6 +1237,88 @@ mod tests {
             apply(&mut card, &patch, now()),
             Err(VcardError::Unrepresentable { .. })
         ));
+    }
+
+    /// A structured set is keyed on the caller's name. Keying on the
+    /// converted names once replaced every `X-ABLabel` on the card when
+    /// `RELATED` or `ANNIVERSARY` was set on a 3.0 card.
+    #[test]
+    fn a_structured_set_touches_only_the_property_it_names() {
+        let mut card = apple();
+        card.properties
+            .push(Property::new("LABEL", "keep me").with_group(Some("item9".to_owned())));
+        let labels_before = card.find_all(apple::LABEL).count();
+        assert_eq!(labels_before, 6);
+        let set = |name: &str, params: &[(&str, &[&str])], value: &str| ContactPatch {
+            set_properties: vec![PropertyView {
+                name: name.to_owned(),
+                group: None,
+                params: params
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.iter().map(|s| (*s).to_owned()).collect()))
+                    .collect(),
+                value: PropertyValue::Text(value.to_owned()),
+            }],
+            ..ContactPatch::default()
+        };
+        apply(
+            &mut card,
+            &set(
+                "RELATED",
+                &[("VALUE", &["text"]), ("TYPE", &["friend"])],
+                "Pat",
+            ),
+            now(),
+        )
+        .unwrap();
+        // Both old related-name groups (item5, item6) went with their labels;
+        // the new relation brought one label; every other label stayed.
+        assert_eq!(card.find_all(apple::RELATED_NAMES).count(), 1);
+        assert_eq!(card.find_all(apple::LABEL).count(), labels_before - 2 + 1);
+        assert_eq!(card.group_label(Some("item1")).as_deref(), Some("OTHER"));
+        assert_eq!(card.group_label(Some("item3")).as_deref(), Some("HOME"));
+        assert_eq!(
+            card.group_label(Some("item4")).as_deref(),
+            Some("Anniversary")
+        );
+        apply(&mut card, &set("ANNIVERSARY", &[], "20100602"), now()).unwrap();
+        assert_eq!(card.find_all(apple::DATE).count(), 1);
+        assert_eq!(
+            typed::view(&card).anniversary.as_deref(),
+            Some("2010-06-02")
+        );
+        assert_eq!(card.find_all(apple::LABEL).count(), labels_before - 2 + 1);
+        assert!(!card.properties.iter().any(|p| p.in_group("item4")));
+        // An ADR with an RFC LABEL parameter adds a grouped LABEL beside it
+        // and leaves the unrelated item9 LABEL alone.
+        apply(
+            &mut card,
+            &set(
+                "ADR",
+                &[("LABEL", &["1 Way"]), ("TYPE", &["work"])],
+                ";;1 Way;Town;;;",
+            ),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(card.find_all("LABEL").count(), 2);
+        assert!(
+            card.properties
+                .iter()
+                .any(|p| p.is("LABEL") && p.in_group("item9"))
+        );
+        assert!(
+            card.find(apple::ADR_COUNTRY).is_none(),
+            "the old address group's X-ABADR went with it"
+        );
+        assert!(card.find("PHOTO").is_some());
+        assert!(card.find("X-UNKNOWN-EXTENSION").is_some());
+        // The typed kind field on a 3.0 card refuses anything but group, loudly.
+        let error = apply(&mut card, &patch_json(r#"{"kind": "individual"}"#), now()).unwrap_err();
+        assert!(error.to_string().contains("KIND:individual"), "{error}");
+        apply(&mut card, &patch_json(r#"{"kind": "group"}"#), now()).unwrap();
+        assert_eq!(card.find(apple::KIND).unwrap().value, "group");
+        assert_eq!(typed::view(&card).kind.as_deref(), Some("group"));
     }
 
     #[test]

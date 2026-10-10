@@ -24,7 +24,7 @@ Three interfaces sit on top of one lossless model (`src/vcard/mod.rs`):
 | field set | every instance of the owned property replaced, at the position of the first one |
 | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes` | that component of `N` only; other components kept |
 | `organization`, `organization_units` | that part of `ORG` only; `organization: null` removes `ORG` |
-| `set_properties` | every stored instance of each listed name replaced by the listed ones; rendered as RFC 6350 and converted to the card's version like a typed field (`PREF=1` becomes `TYPE=PREF` on 3.0, `GENDER` is refused), 3.0-only names written as given on a 3.0 card; `FN` may not be empty, sizes are capped as for typed fields, embedded media must be base64 |
+| `set_properties` | every stored instance of each listed name replaced by the listed ones; rendered as RFC 6350 and converted to the card's version like a typed field (`PREF=1` becomes `TYPE=PREF` on 3.0, `GENDER` is refused), 3.0-only names written as given on a 3.0 card. Replacement is keyed on the name the caller wrote, with the same stored aliases a typed field owns (`RELATED` also replaces `X-ABRELATEDNAMES`, `ANNIVERSARY` the Anniversary-labelled `X-ABDATE`, `KIND`/`MEMBER` their `X-ADDRESSBOOKSERVER-` forms, `ADR` its `X-ABADR`); companions the conversion produces ride along and never replace anything. `FN` may not be empty, sizes are capped as for typed fields, embedded media must be base64 |
 | `remove_properties` | every instance of each listed name removed |
 | `version` | convert the card first (removals run before the conversion) |
 
@@ -61,7 +61,7 @@ Typed: the input/output field, or `properties` when there is none.
 | --- | --- | --- | --- | --- |
 | `BEGIN` / `END` | | | same | Never in `properties`. Nested `AGENT` cards are kept verbatim. |
 | `SOURCE` | raw | `properties` | same | |
-| `KIND` | text | `kind` | `group` → `X-ADDRESSBOOKSERVER-KIND`; `individual` dropped (the default); other kinds **refused** | Both spellings read as `kind`. Apple treats any value of the X- property as a group. |
+| `KIND` | text | `kind` | `group` → `X-ADDRESSBOOKSERVER-KIND`; on a whole-card conversion `individual` is dropped as the default and other kinds are **refused**; the typed `kind` field on a 3.0 card refuses anything but `group` | Both spellings read as `kind`. Apple treats any value of the X- property as a group. |
 | `XML` | text | `properties` | **refused** | |
 | `FN` | text | `full_name` | same | Required on create; cannot be cleared. |
 | `N` | structured(5) | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes`; read also `name` | same | Always written on create (RFC 2426 requires it). `SORT-AS` ↔ `SORT-STRING`. |
