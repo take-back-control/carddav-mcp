@@ -37,8 +37,17 @@ stored. Birthdays and anniversaries take `YYYY-MM-DD` or `--MM-DD` for an
 unknown year. Any other property can be written by name through
 `set_properties` and `remove_properties`. Converting a card between versions
 is explicit and refuses, rather than drops, properties the target cannot hold.
+
+Stalwart stores a card's properties, not its bytes, and renders the vCard
+version each reader asks for, 3.0 for readers that do not ask. A write is
+therefore read back in the version it was written in before it is reported,
+and undone if the server does not serve it so; a 4.0 result says in
+`warnings` how 3.0 readers (Apple Contacts) receive the card. An update
+without `version` writes the version those readers see unless the data cannot
+live there. `list_contacts`
+and `search_contacts` take an optional `version` for the rendering returned.
 [docs/vcard-inventory.md](docs/vcard-inventory.md) lists every property and
-parameter of both RFCs with its handling.
+parameter of both RFCs with its handling, and how versions behave on the server.
 
 ## Security model
 

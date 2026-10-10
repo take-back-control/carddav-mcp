@@ -144,8 +144,8 @@ pub mod apple {
 }
 
 /// RFC 6350 §5 parameters, with the RFC 2426 §4 ones vCard 3.0 adds. The
-/// conversion rules in `convert` handle each one; this list pins that claim.
-#[cfg(test)]
+/// conversion rules in `convert` handle each one, and `convert::foreign`
+/// uses the versions to spot a parameter a card's version does not define.
 pub const PARAMETERS: &[(&str, Defined)] = &[
     ("LANGUAGE", Defined::Both),
     ("VALUE", Defined::Both),
@@ -193,6 +193,20 @@ pub fn value_kind(name: &str, version: Version) -> ValueKind {
 /// extensions and exist everywhere.
 pub fn defined_in(name: &str, version: Version) -> bool {
     match lookup(name).map(|spec| spec.defined) {
+        None | Some(Defined::Both) => true,
+        Some(Defined::V3Only) => version == Version::V3,
+        Some(Defined::V4Only) => version == Version::V4,
+    }
+}
+
+/// Whether a standardized parameter exists in `version`. Unknown names are
+/// extensions and exist everywhere.
+pub fn param_defined_in(name: &str, version: Version) -> bool {
+    match PARAMETERS
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(name))
+        .map(|(_, defined)| *defined)
+    {
         None | Some(Defined::Both) => true,
         Some(Defined::V3Only) => version == Version::V3,
         Some(Defined::V4Only) => version == Version::V4,

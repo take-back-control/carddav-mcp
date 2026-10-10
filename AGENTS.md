@@ -40,7 +40,9 @@ Contacts are vCards. `src/vcard/` holds the lossless model (3.0 and 4.0), the
 property inventory, the version converter and the patch applier; `mcp.rs`
 only maps tool input to it. `docs/vcard-inventory.md` is the field-by-field
 account and changes with `src/vcard/registry.rs`. Create writes 3.0 unless
-asked for 4.0; update patches the stored card and keeps its version.
+asked for 4.0; update patches the stored card in the version its data is in.
+`contact_write.rs` is the write flow: read, patch, PUT, read back in the
+version written, undo when the readback disagrees.
 
 Keep the HTTP/OAuth/session/Dockerfile/CI identical in shape; only the backend
 client + tool list change. Self-contained repo (no third shared-crate repo).
@@ -340,3 +342,48 @@ cargo test --all-features --locked
   the server to accept any port for a loopback entry. Relax the port only for
   cleartext `http` on a loopback host; scheme, host, path and query stay exact,
   and `https` / private-use entries keep exact matching including the port.
+- **Stalwart stores a card's properties, not its bytes, and the VERSION line
+  of a card read without asking is the address book default, not the data's
+  version.** `calcard` drops the stored `VERSION` entry on output and
+  `dav/card/get.rs` renders `headers.vcard_version` (from `Accept: text/vcard;
+  version=X`) or `groupware.vcard_version`; the `address-data` element's
+  `version` attribute does the same for REPORT. Rendering adapts syntax only,
+  so a card written as 4.0 reads back as `VERSION:3.0` carrying `GENDER`,
+  `PREF=1` and `ANNIVERSARY`. Measured live 2026-10-10 by Lucy on `v0.2.0`
+  and confirmed by Clark with explicit `Accept` probes; verified in source.
+- So **a readback that does not name the version it wants proves nothing
+  about the write**, and a result that echoes the input's version is a claim,
+  not a measurement. Ask for the version written (`get_contact(.., Some(v))`),
+  check VERSION, foreign constructs and UID, and undo the write when the
+  server disagrees. `v0.2.0` reported `4.0` from the input and the live proof
+  caught it; `contact_write.rs` is the fix and the fake server in its tests is
+  the server behaviour, with its fidelity limits stated in the test doc.
+- **"The card is already 3.0, skip the conversion" is wrong on this server.**
+  A `version: "3.0"` request on data written as 4.0 read the 3.0 rendering,
+  saw `VERSION:3.0` and left `ANNIVERSARY` and `PREF=1` in place. The
+  version a card is *in* is decided by its constructs (`convert::foreign`),
+  never by the VERSION line alone; `normalize` runs on every write.
+- **Partial normalization must agree with the whole-card converter.**
+  `to_v4` rewrites `TYPE=PREF` to `PREF=1` on every property, `X-` ones
+  included; a `normalize` that exempted `X-` properties left `PREF=1` on
+  `X-ADDRESSING-GRAMMAR` in a 3.0 card after a 4.0-to-3.0 round trip. One
+  rule table, applied by name for properties and uniformly for parameters.
+- The book setting `vCardVersion: v3` is the *unrequested* default and keeps
+  Apple clients on 3.0. Flipping it to `v4` would make 4.0 the unrequested
+  rendering for every client at once; it is not a fix for this connector and
+  is not the fleet's to change here (Clark owns Stalwart; see t_21412975).
+- **A fake that renders verbatim hides exactly the rules it does not emulate.**
+  The first fake Stalwart kept dates and `data:` URIs as written; calcard
+  renders a year-less date as `--MM-DD` in 3.0 (`--MMDD` in 4.0) and escapes
+  the URI comma as `base64\,`. Against the fake every test was green; against
+  the real forms a plain 3.0 card was promoted to 4.0 by an unrelated update,
+  and every 4.0-to-3.0 conversion of a card with a photo refused. The
+  independent review found both by teaching the fake the real forms. State a
+  fake's fidelity limits in its doc, and treat each stated limit as a place a
+  defect can hide rather than a disclaimer.
+- Without `version`, the connector writes the version readers that do not ask
+  see; it switches to 4.0 only when `normalize` refuses the 3.0 rendering
+  (a lossy 4.0 construct: `GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE` on
+  a `URL`), never because a construct merely *looks* like 4.0 (`PREF=1`, a
+  year-less date), because the server's own 3.0 rendering of 3.0 data looks
+  like that too.

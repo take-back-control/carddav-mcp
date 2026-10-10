@@ -2,6 +2,42 @@
 
 This project follows semantic versioning.
 
+## [0.2.1] - 2026-10-10
+
+### Fixed
+
+- `create_contact` and `update_contact` reported `version: "4.0"` from the
+  input while the server, which stores properties and renders the version a
+  reader asks for, served the card as `VERSION:3.0` with `GENDER`, `PREF=1`
+  and `ANNIVERSARY` inside to every reader that did not ask. A write is now
+  read back in the version written and the result is that readback; when the
+  server does not serve it so, the write is undone (new card deleted, updated
+  card restored) and the call fails saying what the server did. A 4.0 result
+  carries a `warnings` entry measured from the server's 3.0 rendering.
+- `version: "3.0"` on a card the server already rendered as 3.0 was a no-op
+  and left `ANNIVERSARY` and `PREF=1` in place. A card is now read in the
+  version its data is in and converted from there; constructs a card's VERSION
+  does not define (`vcard::convert::foreign`) are normalized to the version's
+  own forms or refused by name on every write.
+- An inline `PHOTO` whose 3.0 rendering kept `MEDIATYPE` beside `ENCODING=b`
+  was turned into a `VALUE=uri` reference on conversion, and a `data:` URI
+  with its comma escaped (`base64\,`, which the server's 4.0 rendering
+  writes) was refused as "not base64" on conversion to 3.0.
+
+### Added
+
+- `version` on `list_contacts` and `search_contacts`, the rendering to ask the
+  server for. `ContactWriteResult` carries `contact`, `vcard` and `warnings`
+  from the readback; `warnings` also names any property the server dropped
+  or added.
+
+### Changed
+
+- An update without `version` writes the card in the version readers that do
+  not ask see (3.0 here), converting lossless 4.0 constructs; it keeps the
+  card in 4.0 only when 3.0 cannot hold the data (`GENDER`, `LANG`, a URI
+  `RELATED`), and says so.
+
 ## [0.2.0] - 2026-10-10
 
 ### Changed

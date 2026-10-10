@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{NaiveDate, Utc};
-use rand::RngCore as _;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerInfo};
@@ -22,20 +21,17 @@ use tracing::{Instrument as _, Span};
 use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
-use crate::carddav_client::{CardDavClient, CardDavError, DavContact};
+use crate::carddav_client::{CardDavClient, DavContact};
+use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
 use crate::vcard::typed::{self, ContactPatch, ContactView};
-use crate::vcard::{VCard, VcardError, Version, patch as vcard_patch};
+use crate::vcard::{VCard, Version};
 
 const MAX_CONTACT_LIMIT: usize = 100;
 /// Widest birthday window. A year covers every card exactly once, so anything
 /// larger would repeat rather than reveal.
 const MAX_BIRTHDAY_DAYS: u32 = 366;
-/// Cap on a card this service creates, and on how much an update may grow a
-/// stored card. A stored card larger than this (a photo) is still updatable:
-/// the cap is on growth, not on the card.
-const MAX_VCARD_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct CardDavMcpService {
@@ -132,32 +128,6 @@ fn missing_token_err() -> ErrorData {
     ErrorData::internal_error("no access token in request context", None)
 }
 
-fn map_vcard_err(error: VcardError) -> ErrorData {
-    let message = match error {
-        VcardError::Unrepresentable { version, items } => format!(
-            "not representable in vCard {version}: {items}. Remove them with `remove_properties`, or keep the stored version."
-        ),
-        other => other.to_string(),
-    };
-    ErrorData::invalid_params(message, None)
-}
-
-fn map_carddav_err(error: CardDavError) -> ErrorData {
-    match error {
-        CardDavError::Unauthorized => ErrorData::new(
-            rmcp::model::ErrorCode(audit::AUTH_EXPIRED_CODE),
-            "auth expired or Stalwart rejected bearer; reconnect".to_owned(),
-            None,
-        ),
-        CardDavError::NotFound
-        | CardDavError::Conflict
-        | CardDavError::TooLarge
-        | CardDavError::InvalidHref(_)
-        | CardDavError::InvalidData(_) => ErrorData::invalid_params(error.to_string(), None),
-        other => ErrorData::internal_error(other.to_string(), None),
-    }
-}
-
 fn make_tool_span(tool: &'static str, user: &str, resource: Option<&str>) -> Span {
     tracing::info_span!(
         "mcp.tool",
@@ -236,6 +206,12 @@ pub struct ListContactsParams {
     /// Maximum contacts returned. Defaults to 25 and is capped at 100.
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
+    /// vCard version to return the cards in. Omit for the server's default
+    /// rendering (3.0 here), which is what clients that do not ask receive.
+    /// The server renders stored data in the version asked for, so a card
+    /// written as 4.0 reads as 3.0 unless this says `"4.0"`.
+    #[serde(default)]
+    pub version: Option<Version>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -248,6 +224,10 @@ pub struct SearchContactsParams {
     /// Maximum contacts returned across all address books. Defaults to 25, capped at 100.
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
+    /// vCard version to return the cards in. Omit for the server's default
+    /// rendering (3.0 here); see `list_contacts`.
+    #[serde(default)]
+    pub version: Option<Version>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -261,7 +241,8 @@ pub struct ContactSummary {
     /// typed fields are then empty and only `vcard` is meaningful.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parse_error: Option<String>,
-    /// Original vCard text as stored.
+    /// vCard text as the server served it, in the version requested or its
+    /// default rendering.
     pub vcard: String,
 }
 
@@ -367,13 +348,27 @@ pub struct DeleteContactParams {
     pub etag: Option<String>,
 }
 
+/// A write that was read back. `version`, `contact` and `vcard` describe the
+/// card as the server served it in that version after the write, not the
+/// input: the call fails, and the write is undone, when the readback does not
+/// confirm the version.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactWriteResult {
     pub href: String,
+    /// `ETag` after the write, from the readback.
     pub etag: Option<String>,
     pub uid: String,
-    /// vCard version of the card as written.
+    /// vCard version the card was written in and read back as.
     pub version: Version,
+    /// The card as served after the write, typed.
+    pub contact: ContactView,
+    /// The card as served after the write, in `version`.
+    pub vcard: String,
+    /// Caveats measured after the write. A 4.0 write on a server that renders
+    /// per request reports here how readers that do not ask for 4.0 (Apple
+    /// Contacts) receive the card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -500,7 +495,7 @@ impl CardDavMcpService {
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
             let contacts = self
                 .carddav
-                .list_contacts(&token.0, &params.addressbook_href)
+                .list_contacts(&token.0, &params.addressbook_href, params.version)
                 .await
                 .map_err(map_carddav_err)?
                 .into_iter()
@@ -579,7 +574,7 @@ impl CardDavMcpService {
             for href in hrefs {
                 let contacts = self
                     .carddav
-                    .list_contacts(&token.0, &href)
+                    .list_contacts(&token.0, &href, None)
                     .await
                     .map_err(map_carddav_err)?;
                 for contact in contacts {
@@ -688,7 +683,7 @@ impl CardDavMcpService {
             for href in hrefs {
                 let matches = self
                     .carddav
-                    .search_contacts(&token.0, &href, &params.query)
+                    .search_contacts(&token.0, &href, &params.query, params.version)
                     .await
                     .map_err(map_carddav_err)?;
                 for contact in matches {
@@ -722,7 +717,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact in an address book as vCard 3.0 (default) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The write is protected with If-None-Match.",
+        description = "Create a contact in an address book as vCard 3.0 (default, what Apple and clients that do not ask for a version receive) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The new card is read back in the requested version and the result is that readback; if the server does not serve it in that version the card is deleted again and the call fails. A 4.0 result carries a warning describing how 3.0 readers receive the card. The write is protected with If-None-Match.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -743,33 +738,18 @@ impl CardDavMcpService {
         let span = make_tool_span("create_contact", &user, Some(&resource));
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
             let mut fields = params.contact.fields;
             fields.full_name = Some(params.contact.full_name);
-            let version = fields.version.unwrap_or(Version::V3);
-            typed::validate(&fields, true).map_err(map_vcard_err)?;
-            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let uid = fields.uid.clone().unwrap_or_else(generate_uid);
-            typed::validate_uid(&uid).map_err(map_vcard_err)?;
-            let card =
-                vcard_patch::create(&fields, version, &uid, Utc::now()).map_err(map_vcard_err)?;
-            let vcard = card.serialize();
-            if vcard.len() > MAX_VCARD_BYTES {
-                return Err(ErrorData::invalid_params(
-                    format!("generated vCard exceeds {MAX_VCARD_BYTES} bytes"),
-                    None,
-                ));
-            }
-            let written = self
-                .carddav
-                .create_contact(&token.0, &params.addressbook_href, &uid, &vcard)
-                .await
-                .map_err(map_carddav_err)?;
-            structured_result(&ContactWriteResult {
-                href: written.href,
-                etag: written.etag,
-                uid,
-                version,
-            })
+            let written = contact_write::create(
+                &self.carddav,
+                &token.0,
+                &params.addressbook_href,
+                &fields,
+                Utc::now(),
+            )
+            .await?;
+            structured_result(&write_result(written))
         }
         .instrument(span.clone())
         .await;
@@ -787,7 +767,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. Birthday takes YYYY-MM-DD or --MM-DD. The card keeps its vCard version unless `contact.version` asks for a conversion, which refuses rather than drops unrepresentable properties. Uses ETag concurrency control.",
+        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. Birthday takes YYYY-MM-DD or --MM-DD. The card is worked in the version its data is in (3.0 for Apple cards) unless `contact.version` asks for one, in which case it is converted; constructs the version does not define are converted to its forms or refused by name, never dropped. The card is read back in that version and the result is that readback; if the server does not serve it so, the previous card is restored and the call fails. Uses ETag concurrency control.",
         annotations(
             title = "Update contact",
             read_only_hint = false,
@@ -808,28 +788,17 @@ impl CardDavMcpService {
         let span = make_tool_span("update_contact", &user, Some(&resource));
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
-            // Everything that can be rejected is rejected here, before the
-            // card is fetched, so a bad input never reaches a PUT.
-            typed::validate(&params.contact, false).map_err(map_vcard_err)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let existing = self
-                .carddav
-                .get_contact(&token.0, &params.contact_href)
-                .await
-                .map_err(map_carddav_err)?;
-            let plan = plan_update(&existing.vcard, &params.contact, Utc::now())?;
-            let etag = params.etag.as_deref().or(existing.etag.as_deref());
-            let written = self
-                .carddav
-                .update_contact(&token.0, &params.contact_href, etag, &plan.vcard)
-                .await
-                .map_err(map_carddav_err)?;
-            structured_result(&ContactWriteResult {
-                href: written.href,
-                etag: written.etag,
-                uid: plan.uid,
-                version: plan.version,
-            })
+            let written = contact_write::update(
+                &self.carddav,
+                &token.0,
+                &params.contact_href,
+                params.etag.as_deref(),
+                &params.contact,
+                Utc::now(),
+            )
+            .await?;
+            structured_result(&write_result(written))
         }
         .instrument(span.clone())
         .await;
@@ -929,54 +898,16 @@ fn href_id(href: &str) -> String {
         .to_owned()
 }
 
-/// The card an update will PUT, with its UID and version.
-#[derive(Debug)]
-struct UpdatePlan {
-    vcard: String,
-    uid: String,
-    version: Version,
-}
-
-/// Everything `update_contact` decides between the GET and the PUT, kept
-/// free of I/O so the refusals (unparseable stored card, UID change, growth
-/// cap) are testable without a DAV server.
-fn plan_update(
-    stored: &str,
-    patch: &ContactPatch,
-    now: chrono::DateTime<Utc>,
-) -> Result<UpdatePlan, ErrorData> {
-    let mut card = VCard::parse(stored).map_err(|error| {
-        ErrorData::invalid_params(
-            format!("stored card is not a vCard this server can modify safely: {error}"),
-            None,
-        )
-    })?;
-    let uid = card
-        .text("UID")
-        .map(|uid| uid.trim().to_owned())
-        .filter(|uid| !uid.is_empty())
-        .ok_or_else(|| {
-            ErrorData::invalid_params("existing vCard has no UID; refusing replacement", None)
-        })?;
-    if patch.uid.as_ref().is_some_and(|given| given != &uid) {
-        return Err(ErrorData::invalid_params(
-            "contact UID cannot be changed during update",
-            None,
-        ));
+fn write_result(written: contact_write::Written) -> ContactWriteResult {
+    ContactWriteResult {
+        href: written.href,
+        etag: written.etag,
+        uid: written.uid,
+        version: written.version,
+        contact: written.contact,
+        vcard: written.vcard,
+        warnings: written.warnings,
     }
-    vcard_patch::apply(&mut card, patch, now).map_err(map_vcard_err)?;
-    let vcard = card.serialize();
-    if vcard.len() > stored.len() + MAX_VCARD_BYTES {
-        return Err(ErrorData::invalid_params(
-            format!("update would grow the vCard by more than {MAX_VCARD_BYTES} bytes"),
-            None,
-        ));
-    }
-    Ok(UpdatePlan {
-        vcard,
-        uid,
-        version: card.version,
-    })
 }
 
 fn contact_summary(contact: DavContact) -> ContactSummary {
@@ -996,12 +927,6 @@ fn contact_summary(contact: DavContact) -> ContactSummary {
             vcard: contact.vcard,
         },
     }
-}
-
-fn generate_uid() -> String {
-    let mut bytes = [0_u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    format!("{}@carddav-mcp", hex::encode(bytes))
 }
 
 #[cfg(test)]
@@ -1068,68 +993,6 @@ mod tests {
             serde_json::from_str(r#"{"contact_href": "/dav/card/u/default/a.vcf", "contact": {}}"#)
                 .unwrap();
         assert!(params.contact.birthday.is_keep());
-    }
-
-    #[test]
-    fn update_plan_refuses_what_must_not_reach_the_put() {
-        let now = Utc::now();
-        let stored = crate::vcard::fixtures::APPLE_V3;
-        let patch: ContactPatch = serde_json::from_str(r#"{"birthday": "1990-04-15"}"#).unwrap();
-        let plan = plan_update(stored, &patch, now).unwrap();
-        assert_eq!(plan.uid, "3f0fe8908edfce50");
-        assert_eq!(plan.version, Version::V3);
-        assert!(plan.vcard.contains("\r\nBDAY:1990-04-15\r\n"));
-        assert!(plan.vcard.contains("X-ABRELATEDNAMES"));
-        assert!(plan.vcard.contains("PHOTO;"));
-        // Not a card at all.
-        let error = plan_update("hello", &patch, now).unwrap_err();
-        assert!(error.message.contains("not a vCard"), "{}", error.message);
-        // A card without a UID is never replaced.
-        let error = plan_update(
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nEND:VCARD\r\n",
-            &patch,
-            now,
-        )
-        .unwrap_err();
-        assert!(error.message.contains("no UID"), "{}", error.message);
-        // The UID cannot change.
-        let moved: ContactPatch = serde_json::from_str(r#"{"uid": "other"}"#).unwrap();
-        let error = plan_update(stored, &moved, now).unwrap_err();
-        assert!(
-            error.message.contains("UID cannot be changed"),
-            "{}",
-            error.message
-        );
-        // A refused field names the version and leaves no plan.
-        let gender: ContactPatch = serde_json::from_str(r#"{"gender": {"sex": "F"}}"#).unwrap();
-        let error = plan_update(stored, &gender, now).unwrap_err();
-        assert!(
-            error.message.contains("vCard 3.0: GENDER"),
-            "{}",
-            error.message
-        );
-        // Growth is capped relative to the stored size: a photo at the media
-        // limit fits, and so does 8 KiB on a card already at 256 KiB.
-        let photo = ContactPatch {
-            photo: typed::Patch::Set(typed::Media {
-                data_base64: Some("A".repeat(typed::MAX_MEDIA_BYTES)),
-                media_type: Some("image/jpeg".to_owned()),
-                ..typed::Media::default()
-            }),
-            ..ContactPatch::default()
-        };
-        assert!(plan_update(stored, &photo, now).is_ok());
-        let padded = format!(
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:x\r\nNOTE:{}\r\nEND:VCARD\r\n",
-            "z".repeat(MAX_VCARD_BYTES)
-        );
-        let grow: ContactPatch = serde_json::from_str(&format!(
-            r#"{{"set_properties": [{{"name": "X-A", "value": "{}"}}, {{"name": "X-B", "value": "{}"}}]}}"#,
-            "a".repeat(typed::MAX_FIELD_BYTES - 10),
-            "b".repeat(typed::MAX_FIELD_BYTES - 10)
-        ))
-        .unwrap();
-        assert!(plan_update(&padded, &grow, now).is_ok());
     }
 
     #[test]
