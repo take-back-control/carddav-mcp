@@ -54,7 +54,7 @@ pub fn convert(card: &VCard, target: Version) -> Result<VCard, VcardError> {
 /// property or parameter in a 3.0 card, or the reverse (`TYPE=PREF` counts as
 /// 3.0-only, since RFC 6350 ranks with `PREF=n`), and a `BDAY` or
 /// `ANNIVERSARY` in the other version's date form. Extension properties are
-/// never foreign. A server that stores the
+/// never foreign by name; their parameters are judged like everyone's. A server that stores the
 /// parsed properties and renders whatever version a reader asks for produces
 /// exactly such cards, which is how a "VERSION:3.0 card carrying GENDER and
 /// PREF=1" is told apart from a vCard 3.0 card. Sorted and deduplicated.
@@ -70,11 +70,9 @@ pub fn foreign(card: &VCard) -> Vec<String> {
 
 fn foreign_in(property: &Property, version: Version) -> Vec<String> {
     let name = property.name.to_ascii_uppercase();
-    if registry::lookup(&name).is_none() {
-        // An extension's parameters and value forms are its own syntax
-        // (Apple writes `X-ABDATE;TYPE=PREF` in both versions).
-        return Vec::new();
-    }
+    // An extension is defined everywhere by name; its parameters follow the
+    // version like everyone's, which is how the whole-card converter treats
+    // them (`X-ABDATE;TYPE=PREF` becomes `X-ABDATE;PREF=1` in 4.0 and back).
     if !registry::defined_in(&name, version) {
         return vec![name];
     }
@@ -99,10 +97,12 @@ fn foreign_in(property: &Property, version: Version) -> Vec<String> {
 }
 
 /// RFC 6350 dates are basic (`19960415`, `--0415`); RFC 2426 dates are
-/// extended (`1996-04-15`, and Apple's `1604-04-15` with the omit-year
-/// marker). A `BDAY` or `ANNIVERSARY` this service can read as a date but
-/// which is written in the other version's form is foreign. Values that are
-/// not dates (`VALUE=text`) are left alone.
+/// extended and complete (`1996-04-15`), with no year-less form at all,
+/// which is why Apple marks one with `X-APPLE-OMIT-YEAR` on `1604-04-15`.
+/// Stalwart renders a year-less date as `--04-15` in 3.0; that is foreign
+/// and normalizes to Apple's form. A `BDAY` or `ANNIVERSARY` this service can
+/// read as a date but which is written in the other version's form is
+/// foreign. Values that are not dates (`VALUE=text`) are left alone.
 fn date_form_is_foreign(property: &Property, version: Version) -> bool {
     if !(property.is("BDAY") || property.is("ANNIVERSARY"))
         || birthday::parse_property(property).is_none()
@@ -131,19 +131,39 @@ pub fn normalize(card: &VCard) -> Result<VCard, VcardError> {
         Version::V4 => Version::V3,
     };
     let mut groups = GroupAllocator::for_card(card);
+    let mut in_batch: Vec<bool> = card
+        .properties
+        .iter()
+        .map(|property| !foreign_in(property, version).is_empty())
+        .collect();
+    if !in_batch.iter().any(|flag| *flag) {
+        return Ok(card.clone());
+    }
+    // A 3.0 construct converts onto a partner that may itself be clean:
+    // `SORT-STRING` onto `N`, a grouped `LABEL` onto the `ADR` of its group.
+    // The partner joins the batch so the pairing rule can find it.
+    if version == Version::V4 {
+        let partners: Vec<usize> = card
+            .properties
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| in_batch[*index])
+            .filter_map(|(_, property)| partner_of(card, property))
+            .collect();
+        for index in partners {
+            in_batch[index] = true;
+        }
+    }
     let mut kept = Vec::with_capacity(card.properties.len());
     let mut batch = Vec::new();
     let mut at = None;
-    for property in &card.properties {
-        if foreign_in(property, version).is_empty() {
-            kept.push(property.clone());
-        } else {
+    for (property, foreign) in card.properties.iter().zip(&in_batch) {
+        if *foreign {
             at.get_or_insert(kept.len());
             batch.push(property.clone());
+        } else {
+            kept.push(property.clone());
         }
-    }
-    if batch.is_empty() {
-        return Ok(card.clone());
     }
     let converted = convert_properties(batch, other, version, &mut groups)?;
     let at = at.unwrap_or(kept.len());
@@ -152,6 +172,20 @@ pub fn normalize(card: &VCard) -> Result<VCard, VcardError> {
         version,
         properties: kept,
     })
+}
+
+fn partner_of(card: &VCard, property: &Property) -> Option<usize> {
+    if property.is("SORT-STRING") {
+        return card.properties.iter().position(|p| p.is("N"));
+    }
+    if property.is("LABEL") {
+        let group = property.group.as_deref()?;
+        return card
+            .properties
+            .iter()
+            .position(|p| p.is("ADR") && p.in_group(group));
+    }
+    None
 }
 
 /// Convert a list of properties from one version to another. The list is
@@ -673,7 +707,14 @@ fn v3_value(
     refused: &mut Vec<String>,
 ) -> bool {
     if registry::is_media(name) {
-        let value = property.value.trim().to_owned();
+        // RFC 6350 §3.4 lets a URI value escape its commas and semicolons,
+        // and Stalwart's renderer writes `base64\,`. The parts are compared
+        // unescaped; the payload is base64, which has neither character.
+        let value = property
+            .value
+            .trim()
+            .replace("\\,", ",")
+            .replace("\\;", ";");
         if let Some(rest) = value.strip_prefix("data:") {
             let Some((meta, data)) = rest.split_once(',') else {
                 refused.push(format!("{name} (malformed data URI)"));
@@ -1179,6 +1220,49 @@ mod tests {
                 .param(apple::OMIT_YEAR)
                 .is_some()
         );
+        // What Stalwart renders for a year-less date in 3.0 has no 3.0 form
+        // either: it normalizes to Apple's marker, losslessly.
+        let rendered =
+            VCard::parse("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:T\r\nBDAY:--04-15\r\nEND:VCARD\r\n")
+                .unwrap();
+        assert_eq!(foreign(&rendered), vec!["BDAY (date form)"]);
+        let bday = normalize(&rendered).unwrap();
+        assert_eq!(bday.find("BDAY").unwrap().value, "1604-04-15");
+        assert_eq!(typed::view(&bday).birthday.as_deref(), Some("--04-15"));
+    }
+
+    #[test]
+    fn a_data_uri_with_an_escaped_comma_converts_to_inline_media() {
+        // Stalwart's 4.0 rendering writes `base64\,`.
+        let card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:T\r\nPHOTO;MEDIATYPE=image/jpeg:data:image/jpeg;base64\\,/9j/4QC+\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let three = convert(&card, Version::V3).unwrap();
+        let photo = three.find("PHOTO").unwrap();
+        assert_eq!(photo.param_values("ENCODING"), vec!["b"]);
+        assert_eq!(photo.param_values("TYPE"), vec!["JPEG"]);
+        assert_eq!(photo.value, "/9j/4QC+");
+    }
+
+    #[test]
+    fn normalize_pulls_the_partner_of_a_three_construct_into_a_four_card() {
+        let card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:T\r\nN:Example;Alex;;;\r\nSORT-STRING:Example\r\nitem1.ADR:;;1 Way;;;;\r\nitem1.LABEL:1 Way\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let normalized = normalize(&card).unwrap();
+        assert_eq!(
+            normalized.find("N").unwrap().param_values("SORT-AS"),
+            vec!["Example"]
+        );
+        assert!(normalized.find("SORT-STRING").is_none());
+        assert_eq!(
+            normalized.find("ADR").unwrap().param_values("LABEL"),
+            vec!["1 Way"]
+        );
+        assert!(normalized.find("LABEL").is_none());
+        assert_eq!(foreign(&normalized), Vec::<String>::new());
     }
 
     #[test]

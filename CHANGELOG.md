@@ -20,13 +20,23 @@ This project follows semantic versioning.
   does not define (`vcard::convert::foreign`) are normalized to the version's
   own forms or refused by name on every write.
 - An inline `PHOTO` whose 3.0 rendering kept `MEDIATYPE` beside `ENCODING=b`
-  was turned into a `VALUE=uri` reference on conversion.
+  was turned into a `VALUE=uri` reference on conversion, and a `data:` URI
+  with its comma escaped (`base64\,`, which the server's 4.0 rendering
+  writes) was refused as "not base64" on conversion to 3.0.
 
 ### Added
 
 - `version` on `list_contacts` and `search_contacts`, the rendering to ask the
   server for. `ContactWriteResult` carries `contact`, `vcard` and `warnings`
-  from the readback.
+  from the readback; `warnings` also names any property the server dropped
+  or added.
+
+### Changed
+
+- An update without `version` writes the card in the version readers that do
+  not ask see (3.0 here), converting lossless 4.0 constructs; it keeps the
+  card in 4.0 only when 3.0 cannot hold the data (`GENDER`, `LANG`, a URI
+  `RELATED`), and says so.
 
 ## [0.2.0] - 2026-10-10
 

@@ -99,7 +99,7 @@ pub async fn create(
         .await
         .map_err(map_carddav_err)?;
     match readback(client, token, &written.href, version, &uid).await {
-        Ok(served) => finish(client, token, written.href, served, uid, version).await,
+        Ok(served) => finish(client, token, written.href, served, &card, uid, version).await,
         Err(problem) => {
             let href = written.href;
             match client
@@ -145,7 +145,18 @@ pub async fn update(
         .await
         .map_err(map_carddav_err)?;
     match readback(client, token, contact_href, plan.version, &plan.uid).await {
-        Ok(served) => finish(client, token, written.href, served, plan.uid, plan.version).await,
+        Ok(served) => {
+            finish(
+                client,
+                token,
+                written.href,
+                served,
+                &plan.card,
+                plan.uid,
+                plan.version,
+            )
+            .await
+        }
         Err(problem) => {
             let version = plan.version;
             match client
@@ -179,6 +190,7 @@ pub async fn update(
 #[derive(Debug)]
 pub struct UpdatePlan {
     pub vcard: String,
+    pub card: VCard,
     pub uid: String,
     pub version: Version,
 }
@@ -220,16 +232,21 @@ pub fn plan_update(
     }
     Ok(UpdatePlan {
         vcard,
-        uid,
         version: card.version,
+        card,
+        uid,
     })
 }
 
-/// Read a card in the version its data is in. The server's default rendering
-/// is asked for first; when it carries constructs its VERSION line does not
-/// define, the data was written in the other version, so that rendering is
-/// fetched and used if it is clean. A card foreign in both renderings is
-/// worked in the default one, where `normalize` converts or refuses by name.
+/// Read a card in the version it will be written in when none is requested:
+/// the version readers that do not ask see (the server's default rendering),
+/// unless that version cannot hold the data. The default rendering is asked
+/// for first; when `normalize` can bring it into its own version (nothing
+/// foreign, or only lossless constructs such as `PREF=1`) it is used as is.
+/// Only when the data has constructs the default version refuses (`GENDER`,
+/// `LANG`, a URI `RELATED`) is the other rendering fetched and used, if it is
+/// clean. A card foreign in both renderings is worked in the default one,
+/// where `normalize` refuses by name.
 async fn read_in_its_own_version(
     client: &CardDavClient,
     token: &str,
@@ -242,7 +259,7 @@ async fn read_in_its_own_version(
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
         return Ok(default_rendering);
     };
-    if convert::foreign(&card).is_empty() {
+    if convert::normalize(&card).is_ok() {
         return Ok(default_rendering);
     }
     let other = match card.version {
@@ -308,16 +325,15 @@ async fn finish(
     token: &str,
     href: String,
     (card, served): (VCard, DavContact),
+    written: &VCard,
     uid: String,
     version: Version,
 ) -> Result<Written, ErrorData> {
-    let warnings = match version {
-        Version::V4 => compatibility_warning(client, token, &href)
-            .await
-            .into_iter()
-            .collect(),
-        Version::V3 => Vec::new(),
-    };
+    let mut warnings = Vec::new();
+    warnings.extend(served_differs(written, &card));
+    if version == Version::V4 {
+        warnings.extend(compatibility_warning(client, token, &href).await);
+    }
     Ok(Written {
         href,
         etag: served.etag,
@@ -327,6 +343,47 @@ async fn finish(
         vcard: served.vcard,
         warnings,
     })
+}
+
+/// The server may keep the version and still not keep every property. The
+/// readback is the result either way; this names what is missing or extra so
+/// the caller does not have to diff.
+fn served_differs(written: &VCard, served: &VCard) -> Option<String> {
+    let names = |card: &VCard| -> Vec<String> {
+        let mut names: Vec<String> = card
+            .properties
+            .iter()
+            .map(|property| property.name.to_ascii_uppercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let (wrote, got) = (names(written), names(served));
+    let missing: Vec<&str> = wrote
+        .iter()
+        .filter(|name| !got.contains(name))
+        .map(String::as_str)
+        .collect();
+    let extra: Vec<&str> = got
+        .iter()
+        .filter(|name| !wrote.contains(name))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() && extra.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !missing.is_empty() {
+        parts.push(format!("missing {}", missing.join(", ")));
+    }
+    if !extra.is_empty() {
+        parts.push(format!("extra {}", extra.join(", ")));
+    }
+    Some(format!(
+        "The server serves a different set of properties than was written: {}.",
+        parts.join("; ")
+    ))
 }
 
 /// After a 4.0 write, ask for the 3.0 rendering and say what readers that do
@@ -467,10 +524,37 @@ mod tests {
             pub cards: BTreeMap<String, Stored>,
             /// Every PUT body, in order, as the server received it.
             pub puts: Vec<(String, String)>,
+            /// The `If-Match` header of each PUT, in the same order.
+            pub put_if_match: Vec<Option<String>>,
             pub deletes: Vec<String>,
             pub default_version: Version,
             pub honors_requested_version: bool,
+            /// A server that keeps the VERSION label it is asked for but
+            /// stores `PREF=n` as `TYPE=PREF`: the data is normalized, the
+            /// label is not.
+            pub normalizes_pref: bool,
             next_etag: u64,
+        }
+
+        /// calcard renders a date in the version's own form: basic in 4.0,
+        /// extended in 3.0, with `--` kept for a year-less date.
+        fn render_date(value: &str, version: Version) -> String {
+            let (prefix, rest) = value
+                .strip_prefix("--")
+                .map_or(("", value), |rest| ("--", rest));
+            let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
+            let plain = rest.replace('-', "") == digits
+                && (digits.len() == 8 || (prefix == "--" && digits.len() == 4));
+            if !plain {
+                return value.to_owned();
+            }
+            match version {
+                Version::V4 => format!("{prefix}{digits}"),
+                Version::V3 if digits.len() == 8 => {
+                    format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..])
+                }
+                Version::V3 => format!("--{}-{}", &digits[..2], &digits[2..]),
+            }
         }
 
         impl State {
@@ -479,29 +563,65 @@ mod tests {
                 let version = version
                     .filter(|_| self.honors_requested_version)
                     .unwrap_or(self.default_version);
+                let properties = stored
+                    .properties
+                    .iter()
+                    .cloned()
+                    .map(|mut property| {
+                        if property.is("BDAY") || property.is("ANNIVERSARY") {
+                            property.value = render_date(&property.value, version);
+                        }
+                        // calcard escapes the comma of a `data:` URI in 4.0.
+                        if version == Version::V4
+                            && crate::vcard::registry::is_media(&property.name)
+                            && property.value.starts_with("data:")
+                        {
+                            property.value = property.value.replacen(',', "\\,", 1);
+                        }
+                        property
+                    })
+                    .collect();
                 Some(
                     VCard {
                         version,
-                        properties: stored.properties.clone(),
+                        properties,
                     }
                     .serialize(),
                 )
+            }
+
+            fn store(&mut self, path: &str, mut properties: Vec<crate::vcard::Property>) -> String {
+                if self.normalizes_pref {
+                    for property in &mut properties {
+                        if property.param("PREF").is_some() {
+                            property.remove_param("PREF");
+                            let mut types: Vec<String> = property
+                                .param_values("TYPE")
+                                .iter()
+                                .map(|value| (*value).to_owned())
+                                .collect();
+                            types.push("PREF".to_owned());
+                            property.set_param("TYPE", types);
+                        }
+                    }
+                }
+                self.next_etag += 1;
+                let etag = format!("\"{}\"", self.next_etag);
+                self.cards.insert(
+                    path.to_owned(),
+                    Stored {
+                        properties,
+                        etag: etag.clone(),
+                    },
+                );
+                etag
             }
 
             /// Store a card's properties directly, as if another client had
             /// written it (the VERSION line is irrelevant, as on the server).
             pub fn seed(&mut self, path: &str, vcard: &str) -> String {
                 let card = VCard::parse(vcard).unwrap();
-                self.next_etag += 1;
-                let etag = format!("\"{}\"", self.next_etag);
-                self.cards.insert(
-                    path.to_owned(),
-                    Stored {
-                        properties: card.properties,
-                        etag: etag.clone(),
-                    },
-                );
-                etag
+                self.store(path, card.properties)
             }
         }
 
@@ -512,13 +632,23 @@ mod tests {
 
         impl FakeStalwart {
             pub async fn start(default_version: Version, honors_requested_version: bool) -> Self {
+                Self::start_with(default_version, honors_requested_version, false).await
+            }
+
+            pub async fn start_with(
+                default_version: Version,
+                honors_requested_version: bool,
+                normalizes_pref: bool,
+            ) -> Self {
                 let server = MockServer::start().await;
                 let state = Arc::new(Mutex::new(State {
                     cards: BTreeMap::new(),
                     puts: Vec::new(),
+                    put_if_match: Vec::new(),
                     deletes: Vec::new(),
                     default_version,
                     honors_requested_version,
+                    normalizes_pref,
                     next_etag: 100,
                 }));
                 for verb in ["PUT", "GET", "DELETE", "REPORT"] {
@@ -585,16 +715,11 @@ mod tests {
                         if !etag_matches(header(request, "if-match"), current.as_deref()) {
                             return ResponseTemplate::new(412);
                         }
-                        state.next_etag += 1;
-                        let etag = format!("\"{}\"", state.next_etag);
-                        state.cards.insert(
-                            path.clone(),
-                            Stored {
-                                properties: card.properties,
-                                etag: etag.clone(),
-                            },
-                        );
+                        let etag = state.store(&path, card.properties);
                         state.puts.push((path, body));
+                        state
+                            .put_if_match
+                            .push(header(request, "if-match").map(ToOwned::to_owned));
                         ResponseTemplate::new(if current.is_some() { 204 } else { 201 })
                             .insert_header("ETag", etag.as_str())
                     }
@@ -748,7 +873,7 @@ mod tests {
                 "PREF on EMAIL",
                 "RELATED"
             ],
-            "this fake renders dates verbatim; calcard renders them per version, so live the BDAY entry is absent"
+            "the 3.0 rendering of a year-less date, --02-29, is not a 3.0 form either"
         );
 
         // The result says so, from the 3.0 rendering it measured.
@@ -887,12 +1012,15 @@ mod tests {
         );
         assert_eq!(written.contact.anniversary.as_deref(), Some("2010-06-01"));
         // Now the data really is 3.0, so the server's 4.0 rendering of it is
-        // the mirror image: 3.0 forms under a 4.0 label (this fake does not
-        // emulate calcard's per-version date rendering, hence BDAY).
+        // the mirror image: 3.0 forms under a 4.0 label.
         let four = fake.with(|state| state.render(&href, Some(Version::V4)).unwrap());
         assert_eq!(
             convert::foreign(&VCard::parse(&four).unwrap()),
-            vec!["BDAY (date form)", "TYPE=PREF on EMAIL", "TYPE=PREF on TEL"]
+            vec![
+                "TYPE=PREF on EMAIL",
+                "TYPE=PREF on TEL",
+                "TYPE=PREF on X-ABDATE"
+            ]
         );
     }
 
@@ -1024,10 +1152,13 @@ mod tests {
         assert!(!after.contains("must not stay"));
         assert_ne!(etag, before_etag, "the restore is a new revision");
         assert_eq!(error.data.as_ref().unwrap()["etag"], etag);
-        // The PUTs were the rejected write and then the restore.
+        // The PUTs were the rejected write and then the restore, and the
+        // restore was conditional on the rejected write's ETag.
         assert_eq!(puts.len(), 3);
         assert!(puts[1].1.contains("must not stay"));
         assert_eq!(puts[2].1, before);
+        let restore_if_match = fake.with(|state| state.put_if_match[2].clone());
+        assert_eq!(restore_if_match.as_deref(), Some("\"103\""));
 
         // 3.0 writes are what this server serves, so they still work.
         let written = update(
@@ -1095,7 +1226,12 @@ mod tests {
             "{}",
             four.vcard
         );
-        assert!(four.vcard.contains("PHOTO;") && four.vcard.contains("data:image/jpeg;base64,"));
+        // The server escapes the comma of the data URI in its 4.0 rendering.
+        assert!(
+            four.vcard.contains("PHOTO;") && four.vcard.contains("data:image/jpeg;base64\\,"),
+            "{}",
+            four.vcard
+        );
         assert!(four.vcard.contains("X-UNKNOWN-EXTENSION;X-PARAM=1:keep me"));
         assert_ne!(four.warnings, Vec::<String>::new());
 
@@ -1131,6 +1267,134 @@ mod tests {
         assert_eq!(three.contact.email_entries, before.email_entries);
         assert_eq!(three.contact.addresses, before.addresses);
         assert_eq!(three.contact.related, before.related);
+    }
+
+    #[tokio::test]
+    async fn a_plain_three_card_with_a_yearless_birthday_stays_three() {
+        // Stalwart renders a year-less date as `--04-15` in 3.0 and `--0415`
+        // in 4.0, so the 4.0 rendering of this card is clean and the 3.0 one
+        // is not. Nothing here asks for 4.0 and nothing in the data needs it,
+        // so the card stays 3.0 (the review's finding 1).
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let client = fake.client();
+        let href = format!("{BOOK}plain.vcf");
+        fake.with(|state| state.seed(
+            &href,
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:plain\r\nFN:Fixture Plain\r\nN:Plain;Fixture;;;\r\nEMAIL;TYPE=INTERNET:old@example.test\r\nBDAY:--04-15\r\nEND:VCARD\r\n",
+        ));
+        let written = update(
+            &client,
+            TOKEN,
+            &href,
+            None,
+            &patch(r#"{"note": "hello", "emails": [{"value": "new@example.test", "preferred": true}]}"#),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.version, Version::V3);
+        assert_eq!(written.warnings, Vec::<String>::new());
+        let stored = fake.with(|state| state.puts[0].1.clone());
+        assert!(stored.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+        assert!(
+            stored.contains("EMAIL;TYPE=PREF,INTERNET:new@example.test"),
+            "{stored}"
+        );
+        assert!(!stored.contains("PREF=1"));
+        // The server's `--04-15` has no 3.0 form; it takes Apple's, losslessly.
+        assert!(
+            stored.contains("BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15"),
+            "{stored}"
+        );
+        assert_eq!(written.contact.birthday.as_deref(), Some("--04-15"));
+    }
+
+    #[tokio::test]
+    async fn four_data_the_default_version_can_hold_is_written_in_the_default_version() {
+        // Without `version`, the card is written in the version readers that
+        // do not ask see. 4.0 data with only lossless constructs (PREF=1,
+        // ANNIVERSARY) therefore becomes 3.0 data, and the result says so.
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let client = fake.client();
+        let created = create(
+            &client,
+            TOKEN,
+            BOOK,
+            &patch(r#"{"full_name": "Fixture Four Lossless", "version": "4.0", "anniversary": "2010-06-01", "emails": [{"value": "a@example.test", "preferred": true}]}"#),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.version, Version::V4);
+        let written = update(
+            &client,
+            TOKEN,
+            &created.href,
+            None,
+            &patch(r#"{"note": "x"}"#),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.version, Version::V3);
+        assert_eq!(written.warnings, Vec::<String>::new());
+        assert!(!written.vcard.contains("PREF=1"));
+        assert!(!written.vcard.contains("ANNIVERSARY"));
+        assert!(written.vcard.contains("X-ABDATE"));
+        assert_eq!(written.contact.anniversary.as_deref(), Some("2010-06-01"));
+        assert!(written.contact.email_entries[0].preferred);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_keeps_the_label_but_normalizes_the_data_is_caught() {
+        // VERSION:4.0 comes back as asked, but PREF=1 was stored as TYPE=PREF.
+        let fake = FakeStalwart::start_with(Version::V3, true, true).await;
+        let client = fake.client();
+        let error = create(&client, TOKEN, BOOK, &patch(VICTOR), now())
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("TYPE=PREF on EMAIL"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("deleted again"), "{}", error.message);
+        fake.with(|state| {
+            assert!(state.cards.is_empty());
+            assert_eq!(state.deletes.len(), 1);
+        });
+        // A 3.0 write is unaffected: TYPE=PREF is its own form.
+        let written = create(
+            &client,
+            TOKEN,
+            BOOK,
+            &patch(r#"{"full_name": "Fixture Three", "emails": [{"value": "a@example.test", "preferred": true}]}"#),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.version, Version::V3);
+        assert_eq!(written.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn served_differs_names_what_is_missing_and_extra() {
+        let wrote = VCard::parse("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:x\r\nNOTE:n\r\nNOTE:m\r\nREV:1\r\nEND:VCARD\r\n").unwrap();
+        let same = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nREV:1\r\nNOTE:n\r\nFN:x\r\nUID:u\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        assert_eq!(served_differs(&wrote, &same), None);
+        let dropped = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:x\r\nREV:1\r\nX-ADDED:1\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            served_differs(&wrote, &dropped).as_deref(),
+            Some(
+                "The server serves a different set of properties than was written: missing NOTE; extra X-ADDED."
+            )
+        );
     }
 
     #[tokio::test]

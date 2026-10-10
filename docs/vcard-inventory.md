@@ -39,9 +39,13 @@ call is a conflict and the call is refused before anything is fetched.
 
 ## Versions
 
-Create writes vCard 3.0 unless `version: "4.0"` is given. Update works in the
-version the card's data is in unless `version` asks for another, in which
-case the card is converted. Typed input is rendered as RFC 6350 properties and
+Create writes vCard 3.0 unless `version: "4.0"` is given. Update without a
+`version` writes the card in the version readers that do not ask see (the
+server default, 3.0 here), converting lossless 4.0 constructs (`PREF=1`,
+`ANNIVERSARY`) to their 3.0 forms; only when that version cannot hold the data
+(`GENDER`, `LANG`, a URI `RELATED`) is the card kept in 4.0, which the result's
+`version` and `warnings` say. `version` asks for one explicitly, and the card
+is converted. Typed input is rendered as RFC 6350 properties and
 then converted with the same rules as a whole-card conversion, so a 3.0 card
 asked for a 4.0-only field (`gender`, `languages`) is refused by name rather
 than silently losing it.
@@ -57,26 +61,32 @@ are dropped.
 Stalwart stores a card's parsed properties, not its bytes, and renders the
 VERSION a reader asks for: `Accept: text/vcard; version=4.0` on a GET, or
 `<address-data version="4.0"/>` in a REPORT; readers that do not ask get the
-address book's default (3.0 here). Rendering adapts syntax (`data:` URI versus
-`ENCODING=b`, RFC 6868 carets, `CHARSET`, date forms) and nothing else, so a
+address book's default (3.0 here). Rendering adapts syntax (`data:` URI with its comma
+escaped as `base64\,` versus `ENCODING=b`, RFC 6868 carets, `CHARSET`, date
+forms: basic in 4.0, extended in 3.0 with `--MM-DD` for a year-less date) and
+nothing else, so a
 card written as 4.0 and read without asking is a `VERSION:3.0` card carrying
 `GENDER`, `PREF=1` and `ANNIVERSARY`. The VERSION line of such a read says
 nothing about the data; `vcard::convert::foreign` lists what in a card its
 own VERSION does not define, and `normalize` converts those constructs to the
 version's own forms (or refuses the lossy ones by name) while leaving every
-other property untouched. Extension (`X-`) properties are never foreign.
+other property untouched. Extension (`X-`) properties are never foreign by
+name; their parameters are judged like everyone's, as the whole-card
+converter treats them.
 
 Every write therefore:
 
-1. reads the card in the version its data is in (the default rendering; when
-   that carries foreign constructs, the other version's rendering, if clean);
+1. reads the card in the version it will be written in: the default rendering
+   when `normalize` can bring it into its own version, otherwise the other
+   version's rendering if that one is clean;
 2. converts when another version is requested, applies the patch, normalizes;
 3. PUTs, then reads the card back **in the version written** and reports that
    readback (`contact`, `vcard`, `version`, `etag`). If the server does not
    serve it in that version, or serves it with foreign constructs, or with
    another UID, the write is undone (a new card is deleted; an updated card
    gets its previous rendering PUT back under the new `ETag`) and the call
-   fails saying what the server did;
+   fails saying what the server did. A served property set that differs from
+   the written one (a property dropped or added) is reported in `warnings`;
 4. after a 4.0 write, also reads the 3.0 rendering and, when it carries
    foreign constructs, says so in `warnings`: this is what Apple Contacts and
    every reader that does not ask for 4.0 receive. A server that keeps the
