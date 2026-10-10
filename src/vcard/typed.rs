@@ -1246,7 +1246,7 @@ mod tests {
         assert_eq!(view.emails, vec!["alex@example.test"]);
         let email = &view.email_entries[0];
         assert!(email.preferred);
-        assert!(email.types.is_empty(), "INTERNET and PREF are not types");
+        assert_eq!(email.types.len(), 0, "INTERNET and PREF are not types");
         assert_eq!(email.label.as_deref(), Some("OTHER"));
         assert_eq!(view.phones, vec!["+65 6123 4567", "+65 6123 0000"]);
         assert_eq!(view.phone_entries[1].types, vec!["work", "voice"]);
@@ -1264,7 +1264,7 @@ mod tests {
         assert_eq!(view.related[0].types, vec!["spouse"]);
         assert_eq!(view.related[0].label.as_deref(), Some("Spouse"));
         assert_eq!(view.related[1].label.as_deref(), Some("Mentor"));
-        assert!(view.related[1].types.is_empty());
+        assert_eq!(view.related[1].types.len(), 0);
         assert_eq!(view.urls[0].value, "https://example.test/alex");
         assert_eq!(view.note.as_deref(), Some("Line one\nLine two, with comma"));
         assert_eq!(view.categories, vec!["Friends", "Work"]);

@@ -332,7 +332,9 @@ cargo test --all-features --locked
 - Clippy here is `pedantic` + `nursery`, so `too_many_lines` fires at 100 and
   `panic` is denied outside test modules that allow it. A rule-table function
   (version conversion) has to be split by concern rather than allowed; it cost
-  a cycle on 2026-10-10.
+  a cycle on 2026-10-10. Run `cargo +stable clippy` before pushing: the pinned
+  1.93 toolchain passed a suite that stable 1.99 failed on `assert_is_empty`,
+  which cost the PR its first CI run the same day.
 - Loopback redirect URIs cannot be matched by exact string equality. A native
   client binds a random ephemeral port per session, and RFC 8252 §7.3 requires
   the server to accept any port for a loopback entry. Relax the port only for
