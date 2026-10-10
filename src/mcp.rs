@@ -817,52 +817,18 @@ impl CardDavMcpService {
                 .get_contact(&token.0, &params.contact_href)
                 .await
                 .map_err(map_carddav_err)?;
-            let mut card = VCard::parse(&existing.vcard).map_err(|error| {
-                ErrorData::invalid_params(
-                    format!("stored card is not a vCard this server can modify safely: {error}"),
-                    None,
-                )
-            })?;
-            let existing_uid = card
-                .text("UID")
-                .map(|uid| uid.trim().to_owned())
-                .filter(|uid| !uid.is_empty())
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "existing vCard has no UID; refusing replacement",
-                        None,
-                    )
-                })?;
-            if params
-                .contact
-                .uid
-                .as_ref()
-                .is_some_and(|uid| uid != &existing_uid)
-            {
-                return Err(ErrorData::invalid_params(
-                    "contact UID cannot be changed during update",
-                    None,
-                ));
-            }
-            vcard_patch::apply(&mut card, &params.contact, Utc::now()).map_err(map_vcard_err)?;
-            let vcard = card.serialize();
-            if vcard.len() > existing.vcard.len() + MAX_VCARD_BYTES {
-                return Err(ErrorData::invalid_params(
-                    format!("update would grow the vCard by more than {MAX_VCARD_BYTES} bytes"),
-                    None,
-                ));
-            }
+            let plan = plan_update(&existing.vcard, &params.contact, Utc::now())?;
             let etag = params.etag.as_deref().or(existing.etag.as_deref());
             let written = self
                 .carddav
-                .update_contact(&token.0, &params.contact_href, etag, &vcard)
+                .update_contact(&token.0, &params.contact_href, etag, &plan.vcard)
                 .await
                 .map_err(map_carddav_err)?;
             structured_result(&ContactWriteResult {
                 href: written.href,
                 etag: written.etag,
-                uid: existing_uid,
-                version: card.version,
+                uid: plan.uid,
+                version: plan.version,
             })
         }
         .instrument(span.clone())
@@ -963,6 +929,56 @@ fn href_id(href: &str) -> String {
         .to_owned()
 }
 
+/// The card an update will PUT, with its UID and version.
+#[derive(Debug)]
+struct UpdatePlan {
+    vcard: String,
+    uid: String,
+    version: Version,
+}
+
+/// Everything `update_contact` decides between the GET and the PUT, kept
+/// free of I/O so the refusals (unparseable stored card, UID change, growth
+/// cap) are testable without a DAV server.
+fn plan_update(
+    stored: &str,
+    patch: &ContactPatch,
+    now: chrono::DateTime<Utc>,
+) -> Result<UpdatePlan, ErrorData> {
+    let mut card = VCard::parse(stored).map_err(|error| {
+        ErrorData::invalid_params(
+            format!("stored card is not a vCard this server can modify safely: {error}"),
+            None,
+        )
+    })?;
+    let uid = card
+        .text("UID")
+        .map(|uid| uid.trim().to_owned())
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| {
+            ErrorData::invalid_params("existing vCard has no UID; refusing replacement", None)
+        })?;
+    if patch.uid.as_ref().is_some_and(|given| given != &uid) {
+        return Err(ErrorData::invalid_params(
+            "contact UID cannot be changed during update",
+            None,
+        ));
+    }
+    vcard_patch::apply(&mut card, patch, now).map_err(map_vcard_err)?;
+    let vcard = card.serialize();
+    if vcard.len() > stored.len() + MAX_VCARD_BYTES {
+        return Err(ErrorData::invalid_params(
+            format!("update would grow the vCard by more than {MAX_VCARD_BYTES} bytes"),
+            None,
+        ));
+    }
+    Ok(UpdatePlan {
+        vcard,
+        uid,
+        version: card.version,
+    })
+}
+
 fn contact_summary(contact: DavContact) -> ContactSummary {
     match VCard::parse(&contact.vcard) {
         Ok(card) => ContactSummary {
@@ -1052,6 +1068,68 @@ mod tests {
             serde_json::from_str(r#"{"contact_href": "/dav/card/u/default/a.vcf", "contact": {}}"#)
                 .unwrap();
         assert!(params.contact.birthday.is_keep());
+    }
+
+    #[test]
+    fn update_plan_refuses_what_must_not_reach_the_put() {
+        let now = Utc::now();
+        let stored = crate::vcard::fixtures::APPLE_V3;
+        let patch: ContactPatch = serde_json::from_str(r#"{"birthday": "1990-04-15"}"#).unwrap();
+        let plan = plan_update(stored, &patch, now).unwrap();
+        assert_eq!(plan.uid, "3f0fe8908edfce50");
+        assert_eq!(plan.version, Version::V3);
+        assert!(plan.vcard.contains("\r\nBDAY:1990-04-15\r\n"));
+        assert!(plan.vcard.contains("X-ABRELATEDNAMES"));
+        assert!(plan.vcard.contains("PHOTO;"));
+        // Not a card at all.
+        let error = plan_update("hello", &patch, now).unwrap_err();
+        assert!(error.message.contains("not a vCard"), "{}", error.message);
+        // A card without a UID is never replaced.
+        let error = plan_update(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nEND:VCARD\r\n",
+            &patch,
+            now,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("no UID"), "{}", error.message);
+        // The UID cannot change.
+        let moved: ContactPatch = serde_json::from_str(r#"{"uid": "other"}"#).unwrap();
+        let error = plan_update(stored, &moved, now).unwrap_err();
+        assert!(
+            error.message.contains("UID cannot be changed"),
+            "{}",
+            error.message
+        );
+        // A refused field names the version and leaves no plan.
+        let gender: ContactPatch = serde_json::from_str(r#"{"gender": {"sex": "F"}}"#).unwrap();
+        let error = plan_update(stored, &gender, now).unwrap_err();
+        assert!(
+            error.message.contains("vCard 3.0: GENDER"),
+            "{}",
+            error.message
+        );
+        // Growth is capped relative to the stored size: a photo at the media
+        // limit fits, and so does 8 KiB on a card already at 256 KiB.
+        let photo = ContactPatch {
+            photo: typed::Patch::Set(typed::Media {
+                data_base64: Some("A".repeat(typed::MAX_MEDIA_BYTES)),
+                media_type: Some("image/jpeg".to_owned()),
+                ..typed::Media::default()
+            }),
+            ..ContactPatch::default()
+        };
+        assert!(plan_update(stored, &photo, now).is_ok());
+        let padded = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:x\r\nNOTE:{}\r\nEND:VCARD\r\n",
+            "z".repeat(MAX_VCARD_BYTES)
+        );
+        let grow: ContactPatch = serde_json::from_str(&format!(
+            r#"{{"set_properties": [{{"name": "X-A", "value": "{}"}}, {{"name": "X-B", "value": "{}"}}]}}"#,
+            "a".repeat(typed::MAX_FIELD_BYTES - 10),
+            "b".repeat(typed::MAX_FIELD_BYTES - 10)
+        ))
+        .unwrap();
+        assert!(plan_update(&padded, &grow, now).is_ok());
     }
 
     #[test]

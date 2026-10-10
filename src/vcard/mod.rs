@@ -175,7 +175,9 @@ impl Property {
             (ValueKind::Raw, Some("text")) => ValueKind::Text,
             (
                 ValueKind::Text,
-                Some("uri" | "date" | "date-time" | "timestamp" | "date-and-or-time"),
+                Some(
+                    "uri" | "date" | "date-time" | "timestamp" | "date-and-or-time" | "utc-offset",
+                ),
             ) => ValueKind::Raw,
             (kind, _) => kind,
         }
@@ -231,14 +233,14 @@ impl PropertyValue {
                 .collect::<Vec<_>>()
                 .join(",")),
             (ValueKind::Structured(arity), Self::Text(text)) => {
-                Ok(pad_components(vec![syntax::escape_text(text)], arity).join(";"))
+                Ok(pad_components(name, vec![syntax::escape_text(text)], arity)?.join(";"))
             }
             (ValueKind::Structured(arity), Self::List(values)) => {
                 let components = values
                     .iter()
                     .map(|value| syntax::escape_text(value))
                     .collect();
-                Ok(pad_components(components, arity).join(";"))
+                Ok(pad_components(name, components, arity)?.join(";"))
             }
             (ValueKind::Structured(arity), Self::Structured(components)) => {
                 let encoded = components
@@ -251,7 +253,7 @@ impl PropertyValue {
                             .join(",")
                     })
                     .collect();
-                Ok(pad_components(encoded, arity).join(";"))
+                Ok(pad_components(name, encoded, arity)?.join(";"))
             }
             (ValueKind::Text | ValueKind::Raw, Self::List(_) | Self::Structured(_))
             | (ValueKind::List, Self::Structured(_)) => Err(VcardError::Invalid(format!(
@@ -280,11 +282,22 @@ impl PropertyValue {
     }
 }
 
-fn pad_components(mut components: Vec<String>, arity: usize) -> Vec<String> {
+fn pad_components(
+    name: &str,
+    mut components: Vec<String>,
+    arity: usize,
+) -> Result<Vec<String>, VcardError> {
+    if arity > 0 && components.len() > arity {
+        return Err(VcardError::Invalid(format!(
+            "{} takes at most {arity} components, got {}",
+            name.to_ascii_uppercase(),
+            components.len()
+        )));
+    }
     while components.len() < arity {
         components.push(String::new());
     }
-    components
+    Ok(components)
 }
 
 /// An ordered, lossless vCard.
@@ -308,9 +321,24 @@ impl VCard {
     /// (vCard 3.0 `AGENT`) is kept verbatim as properties.
     pub fn parse(input: &str) -> Result<Self, VcardError> {
         let lines = syntax::unfold(input);
+        // The version decides parameter syntax (RFC 6868 carets exist only in
+        // 4.0), so it is read before any parameter is.
+        let declared = lines
+            .iter()
+            .find_map(|line| {
+                let (head, value) = line.split_once(':')?;
+                head.split(';')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("VERSION"))
+                    .then(|| value.trim().to_owned())
+            })
+            .ok_or_else(|| VcardError::Syntax("missing VERSION".to_owned()))?;
+        let declared_version = Version::parse(&declared)
+            .ok_or_else(|| VcardError::Syntax(format!("unsupported vCard VERSION {declared}")))?;
+        let caret = declared_version == Version::V4;
         let mut parsed = Vec::with_capacity(lines.len());
         for line in &lines {
-            parsed.push(syntax::parse_content_line(line)?);
+            parsed.push(syntax::parse_content_line(line, caret)?);
         }
         let begin = parsed
             .iter()
@@ -367,6 +395,7 @@ impl VCard {
         for property in &self.properties {
             output.push_str(&syntax::fold(&syntax::serialize_content_line(
                 &property.to_content_line(),
+                self.version == Version::V4,
             )));
             output.push_str("\r\n");
         }
@@ -416,13 +445,13 @@ impl VCard {
             if let Some(number) = property
                 .group
                 .as_deref()
-                .and_then(|group| group.strip_prefix("item"))
-                .and_then(|number| number.parse::<u32>().ok())
+                .filter(|group| group.len() > 4 && group[..4].eq_ignore_ascii_case("item"))
+                .and_then(|group| group[4..].parse::<u32>().ok())
             {
                 highest = highest.max(number);
             }
         }
-        format!("item{}", highest + 1)
+        format!("item{}", highest.saturating_add(1))
     }
 
     /// Group names that still hold a property other than a companion label.
@@ -543,6 +572,10 @@ mod tests {
         );
         let bad = PropertyValue::List(vec!["a".into()]);
         assert!(bad.encode("NOTE", ValueKind::Text).is_err());
+        let too_many = PropertyValue::List((0..8).map(|i| i.to_string()).collect());
+        assert!(too_many.encode("N", ValueKind::Structured(5)).is_err());
+        let open_arity = PropertyValue::List((0..8).map(|i| i.to_string()).collect());
+        assert!(open_arity.encode("ORG", ValueKind::Structured(0)).is_ok());
         let uri = PropertyValue::Text("https://x.test/a\r\nEMAIL:evil".into());
         assert_eq!(
             uri.encode("URL", ValueKind::Raw).unwrap(),
@@ -586,6 +619,11 @@ mod tests {
         assert_eq!(card.group_label(Some("item6")).as_deref(), Some("Mentor"));
         assert_eq!(card.group_label(None), None);
         assert_eq!(card.next_group(), "item7");
+        let mut mixed_case = card.clone();
+        mixed_case
+            .properties
+            .push(Property::new("X-A", "x").with_group(Some("Item12".to_owned())));
+        assert_eq!(mixed_case.next_group(), "item13");
         assert_eq!(card.live_groups().get("item3"), Some(&1));
     }
 }

@@ -120,7 +120,8 @@ pub struct ContentLine {
 /// The value starts at the first `:` outside double quotes. Parameters are
 /// `;`-separated; a bare token without `=` is a vCard 2.1 type shorthand and
 /// is read as `TYPE=token`. Parameter values are `,`-separated unless quoted.
-pub fn parse_content_line(line: &str) -> Result<ContentLine, VcardError> {
+/// `caret` enables RFC 6868 decoding, which applies to vCard 4.0 only.
+pub fn parse_content_line(line: &str, caret: bool) -> Result<ContentLine, VcardError> {
     let mut in_quotes = false;
     let mut colon = None;
     for (index, character) in line.char_indices() {
@@ -186,7 +187,11 @@ pub fn parse_content_line(line: &str) -> Result<ContentLine, VcardError> {
                     raw_value.as_str()
                 };
                 ParamValue {
-                    text: caret_decode(inner),
+                    text: if caret {
+                        caret_decode(inner)
+                    } else {
+                        inner.to_owned()
+                    },
                     quoted,
                 }
             })
@@ -204,8 +209,10 @@ pub fn parse_content_line(line: &str) -> Result<ContentLine, VcardError> {
     })
 }
 
-/// Serialize one logical line without folding.
-pub fn serialize_content_line(line: &ContentLine) -> String {
+/// Serialize one logical line without folding. `caret` enables RFC 6868
+/// encoding (vCard 4.0); without it a parameter value is written as is, with
+/// line breaks removed, since vCard 3.0 has no escape for them.
+pub fn serialize_content_line(line: &ContentLine, caret: bool) -> String {
     let mut output = String::new();
     if let Some(group) = &line.group {
         output.push_str(group);
@@ -220,7 +227,11 @@ pub fn serialize_content_line(line: &ContentLine) -> String {
             if index > 0 {
                 output.push(',');
             }
-            let encoded = caret_encode(&value.text);
+            let encoded = if caret {
+                caret_encode(&value.text)
+            } else {
+                strip_line_breaks(&value.text)
+            };
             let needs_quotes = value.quoted
                 || encoded.contains([';', ',', ':'])
                 || (encoded.is_empty() && param.values.len() > 1);
@@ -406,9 +417,11 @@ mod tests {
 
     #[test]
     fn parses_group_params_quotes_and_colon_in_quoted_param() {
-        let parsed =
-            parse_content_line(r#"item1.EMAIL;type=INTERNET,pref;X-Q="a:b;c":mail@example.test"#)
-                .unwrap();
+        let parsed = parse_content_line(
+            r#"item1.EMAIL;type=INTERNET,pref;X-Q="a:b;c":mail@example.test"#,
+            true,
+        )
+        .unwrap();
         assert_eq!(parsed.group.as_deref(), Some("item1"));
         assert_eq!(parsed.name, "EMAIL");
         assert_eq!(parsed.params.len(), 2);
@@ -424,11 +437,11 @@ mod tests {
 
     #[test]
     fn bare_type_shorthand_is_read_as_type() {
-        let parsed = parse_content_line("TEL;HOME;VOICE:+1").unwrap();
+        let parsed = parse_content_line("TEL;HOME;VOICE:+1", false).unwrap();
         assert_eq!(parsed.params.len(), 2);
         assert!(parsed.params.iter().all(|param| param.is("TYPE")));
         assert_eq!(
-            serialize_content_line(&parsed),
+            serialize_content_line(&parsed, false),
             "TEL;TYPE=HOME;TYPE=VOICE:+1"
         );
     }
@@ -436,26 +449,30 @@ mod tests {
     #[test]
     fn serialization_preserves_case_quoting_and_apple_parameters() {
         let line = r#"PHOTO;X-ABCROP-RECTANGLE="ABClipRect_1&0&0&96&96&7Dl7CtmIBQk9FI2ZQ0uPrA==";TYPE=JPEG;ENCODING=b:/9j/4QC+"#;
-        let parsed = parse_content_line(line).unwrap();
-        assert_eq!(serialize_content_line(&parsed), line);
+        let parsed = parse_content_line(line, false).unwrap();
+        assert_eq!(serialize_content_line(&parsed, false), line);
     }
 
     #[test]
     fn caret_escapes_round_trip() {
-        let parsed = parse_content_line("X-A;LABEL=^'quoted^' line^nnext ^^:v").unwrap();
+        let parsed = parse_content_line("X-A;LABEL=^'quoted^' line^nnext ^^:v", true).unwrap();
         assert_eq!(parsed.params[0].values[0].text, "\"quoted\" line\nnext ^");
         assert_eq!(
-            serialize_content_line(&parsed),
+            serialize_content_line(&parsed, true),
             "X-A;LABEL=^'quoted^' line^nnext ^^:v"
         );
+        // vCard 3.0 has no caret coding: a caret is a caret, byte for byte.
+        let v3 = parse_content_line("X-A;P=a^b^n:v", false).unwrap();
+        assert_eq!(v3.params[0].values[0].text, "a^b^n");
+        assert_eq!(serialize_content_line(&v3, false), "X-A;P=a^b^n:v");
     }
 
     #[test]
     fn rejects_lines_without_separator_or_with_bad_names() {
-        assert!(parse_content_line("no separator here").is_err());
-        assert!(parse_content_line("BAD NAME:x").is_err());
-        assert!(parse_content_line(".EMAIL:x").is_err());
-        assert!(parse_content_line("EMAIL;=x:y").is_err());
+        assert!(parse_content_line("no separator here", true).is_err());
+        assert!(parse_content_line("BAD NAME:x", true).is_err());
+        assert!(parse_content_line(".EMAIL:x", true).is_err());
+        assert!(parse_content_line("EMAIL;=x:y", true).is_err());
     }
 
     #[test]

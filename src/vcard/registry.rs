@@ -64,13 +64,13 @@ pub const PROPERTIES: &[PropertySpec] = &[
     spec("ADR", ValueKind::Structured(7), Defined::Both, false),
     spec("LABEL", ValueKind::Text, Defined::V3Only, false),
     // §6.4 Communications / RFC 2426 §3.3
-    spec("TEL", ValueKind::Raw, Defined::Both, false),
+    spec("TEL", ValueKind::Text, Defined::Both, false),
     spec("EMAIL", ValueKind::Text, Defined::Both, false),
     spec("IMPP", ValueKind::Raw, Defined::Both, false),
     spec("LANG", ValueKind::Raw, Defined::V4Only, false),
     spec("MAILER", ValueKind::Text, Defined::V3Only, true),
     // §6.5 Geographical / RFC 2426 §3.4
-    spec("TZ", ValueKind::Raw, Defined::Both, false),
+    spec("TZ", ValueKind::Text, Defined::Both, false),
     spec("GEO", ValueKind::Raw, Defined::Both, false),
     // §6.6 Organizational / RFC 2426 §3.5
     spec("TITLE", ValueKind::Text, Defined::Both, false),

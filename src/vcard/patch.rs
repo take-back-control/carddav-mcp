@@ -110,7 +110,7 @@ fn apply_contact_points(
 ) -> Result<(), VcardError> {
     for (field, name, kind) in [
         ("emails", "EMAIL", registry::ValueKind::Text),
-        ("phones", "TEL", registry::ValueKind::Raw),
+        ("phones", "TEL", registry::ValueKind::Text),
         ("impp", "IMPP", registry::ValueKind::Raw),
         ("urls", "URL", registry::ValueKind::Raw),
     ] {
@@ -294,14 +294,29 @@ fn apply_structured(
     patch: &ContactPatch,
     ctx: &mut Context,
 ) -> Result<(), VcardError> {
-    // Structured property interface.
+    // Structured property interface. A property is rendered as RFC 6350 and
+    // converted like every typed field, so `PREF=1` becomes `TYPE=PREF` on a
+    // 3.0 card and `GENDER` is refused by name; a 3.0-only property on a 3.0
+    // card (`LABEL`, `SORT-STRING`) is written as given.
     let mut by_name: Vec<(String, Vec<Property>)> = Vec::new();
     for view in &patch.set_properties {
-        let property = view.to_property(ctx.version)?;
-        let name = property.name.to_ascii_uppercase();
-        match by_name.iter_mut().find(|(existing, _)| *existing == name) {
-            Some((_, list)) => list.push(property),
-            None => by_name.push((name, vec![property])),
+        let is_v3_only = ctx.version == Version::V3
+            && !registry::defined_in(&view.name.trim().to_ascii_uppercase(), Version::V4);
+        let properties = if is_v3_only {
+            vec![view.to_property(Version::V3)?]
+        } else {
+            convert_new(
+                vec![view.to_property(Version::V4)?],
+                ctx.version,
+                &mut ctx.groups,
+            )?
+        };
+        for property in properties {
+            let name = property.name.to_ascii_uppercase();
+            match by_name.iter_mut().find(|(existing, _)| *existing == name) {
+                Some((_, list)) => list.push(property),
+                None => by_name.push((name, vec![property])),
+            }
         }
     }
     for (name, properties) in by_name {
@@ -1135,6 +1150,35 @@ mod tests {
         assert!(card.find("X-ADDRESSING-GRAMMAR").is_none());
         assert!(card.find("NICKNAME").is_none());
         assert!(card.find("PHOTO").is_some());
+        // 4.0 parameters through the structured door are converted, not leaked.
+        let mut pref = BTreeMap::new();
+        pref.insert("PREF".to_owned(), vec!["1".to_owned()]);
+        pref.insert("TYPE".to_owned(), vec!["home".to_owned()]);
+        let patch = ContactPatch {
+            set_properties: vec![PropertyView {
+                name: "IMPP".to_owned(),
+                group: None,
+                params: pref,
+                value: PropertyValue::Text("xmpp:a@b.test".into()),
+            }],
+            ..ContactPatch::default()
+        };
+        apply(&mut card, &patch, now()).unwrap();
+        let impp = card.find("IMPP").unwrap();
+        assert!(impp.has_type("PREF"));
+        assert!(impp.param("PREF").is_none());
+        // A 3.0-only property on a 3.0 card is written as given.
+        let patch = ContactPatch {
+            set_properties: vec![PropertyView {
+                name: "SORT-STRING".to_owned(),
+                group: None,
+                params: BTreeMap::new(),
+                value: PropertyValue::Text("Example".into()),
+            }],
+            ..ContactPatch::default()
+        };
+        apply(&mut card, &patch, now()).unwrap();
+        assert_eq!(card.find("SORT-STRING").unwrap().value, "Example");
         // A 4.0-only property through the structured interface is refused on 3.0.
         let patch = ContactPatch {
             set_properties: vec![PropertyView {

@@ -30,7 +30,7 @@ impl GroupAllocator {
 
     pub fn allocate(&mut self) -> String {
         let group = format!("item{}", self.next);
-        self.next += 1;
+        self.next = self.next.saturating_add(1);
         group
     }
 }
@@ -107,8 +107,10 @@ fn to_v4(properties: Vec<Property>, refused: &mut Vec<String>) -> Vec<Property> 
                     .as_deref()
                     .filter(|group| adr_groups.iter().any(|adr| adr.eq_ignore_ascii_case(group)))
                 {
-                    Some(group) => labels_for_adr
-                        .push((group.to_owned(), syntax::unescape_text(&property.value))),
+                    // RFC 6350 §6.3.1 writes the LABEL parameter with the
+                    // same backslash escapes as the 3.0 property value, so
+                    // the text moves verbatim rather than being re-escaped.
+                    Some(group) => labels_for_adr.push((group.to_owned(), property.value.clone())),
                     None => refused.push("LABEL (no ADR in its group)".to_owned()),
                 }
                 continue;
@@ -210,7 +212,24 @@ fn to_v3(
                 refused.push(name);
                 continue;
             }
-            "KIND" => apple::KIND.clone_into(&mut property.name),
+            "KIND" => {
+                // Apple and Stalwart use the X- spelling for groups only; any
+                // other kind written there reads as "a group" to them. The
+                // RFC default `individual` says nothing and is dropped.
+                let kind = syntax::unescape_text(&property.value)
+                    .trim()
+                    .to_ascii_lowercase();
+                match kind.as_str() {
+                    "group" => apple::KIND.clone_into(&mut property.name),
+                    "individual" | "" => continue,
+                    _ => {
+                        refused.push(
+                            "KIND (only `group` and `individual` have a vCard 3.0 form)".to_owned(),
+                        );
+                        continue;
+                    }
+                }
+            }
             "MEMBER" => apple::MEMBER.clone_into(&mut property.name),
             "RELATED" => {
                 v3_related(property, groups, &labelled_groups, &mut output, refused);
@@ -244,8 +263,11 @@ fn to_v3(
             property.group = Some(group.clone());
             let types: Vec<&str> = property.param_values("TYPE");
             let types: Vec<String> = types.iter().map(|value| (*value).to_owned()).collect();
+            // The parameter text is already backslash-escaped text; only a
+            // real line break (from a caret escape) needs encoding.
             let mut label_property =
-                Property::new("LABEL", syntax::escape_text(&label)).with_group(Some(group));
+                Property::new("LABEL", label.replace('\r', "").replace('\n', "\\n"))
+                    .with_group(Some(group));
             label_property.set_param("TYPE", types);
             output.push(property);
             output.push(label_property);
@@ -309,11 +331,14 @@ fn v3_related(
         .iter()
         .any(|labelled| labelled.eq_ignore_ascii_case(&group));
     let types = typed::types_of(&property);
+    // Contacts lists an unlabelled related name under a blank heading, so
+    // a relation with neither a type nor a label gets Apple's "Other".
     let label = types
         .first()
         .and_then(|relation| typed::related_type_to_apple_label(relation))
         .map(apple::encode_builtin_label)
-        .or_else(|| types.first().map(|relation| capitalize(relation)));
+        .or_else(|| types.first().map(|relation| capitalize(relation)))
+        .or_else(|| Some(apple::encode_builtin_label("Other")));
     output
         .push(Property::new(apple::RELATED_NAMES, property.value).with_group(Some(group.clone())));
     if !has_label && let Some(label) = label {
@@ -329,6 +354,10 @@ fn v3_anniversary(
     output: &mut Vec<Property>,
     refused: &mut Vec<String>,
 ) {
+    if property.value.contains(['T', 't']) {
+        refused.push("ANNIVERSARY (has a time part; Apple dates have none)".to_owned());
+        return;
+    }
     let Some(date) = birthday::parse_property(property) else {
         refused.push("ANNIVERSARY (not a plain date)".to_owned());
         return;
@@ -415,11 +444,15 @@ fn v4_value(
         );
     }
     if name == "BDAY" || name == "ANNIVERSARY" {
-        if let Some(date) = birthday::parse_property(property)
-            && !property.value.contains(['T', 't'])
-        {
+        if let Some(date) = birthday::parse_property(property) {
+            // `1996-04-15T09:00:00Z` keeps its time, in RFC 6350 basic form.
+            let time = property
+                .value
+                .trim()
+                .split_once(['T', 't'])
+                .map(|(_, time)| format!("T{}", time.replace(':', "")));
             property.remove_param(apple::OMIT_YEAR);
-            property.value = date.vcard_value(Version::V4).0;
+            property.value = date.vcard_value(Version::V4).0 + time.as_deref().unwrap_or_default();
         } else if property.param(apple::OMIT_YEAR).is_some() {
             refused.push(format!(
                 "{name} (omit-year marker on a value that is not a date)"
@@ -502,8 +535,10 @@ fn v3_params(
                 refused.push(format!("parameter CALSCALE on {name}"));
             }
         } else if param.is("SORT-AS") {
-            if name == "N" {
+            if name == "N" && param.values.len() == 1 {
                 sort_strings.extend(param.texts().map(ToOwned::to_owned));
+            } else if name == "N" {
+                refused.push("parameter SORT-AS with several values on N".to_owned());
             } else {
                 refused.push(format!("parameter SORT-AS on {name}"));
             }
@@ -552,14 +587,33 @@ fn v3_value(
     if pending_mediatype.is_some() {
         refused.push(format!("parameter MEDIATYPE on {name}"));
     }
-    if name == "BDAY"
-        && let Some(date) = birthday::parse_property(property)
-        && !property.value.contains(['T', 't'])
+    if name == "TEL"
+        && property
+            .param_values("VALUE")
+            .first()
+            .is_some_and(|value| value.eq_ignore_ascii_case("uri"))
     {
-        let (value, omit) = date.vcard_value(Version::V3);
-        property.value = value;
-        if let Some((param, placeholder)) = omit {
-            property.set_param(param, vec![placeholder.to_owned()]);
+        // RFC 2426 TEL is a phone-number text; Apple shows a `tel:` URI
+        // literally. Keep the number, spell the extension out, drop VALUE.
+        let number = property.value.trim();
+        let number = number
+            .get(..4)
+            .filter(|head| head.eq_ignore_ascii_case("tel:"))
+            .map_or(number, |_| &number[4..]);
+        property.value = syntax::escape_text(&number.replace(";ext=", " ext. "));
+        property.remove_param("VALUE");
+    }
+    if name == "BDAY" {
+        if property.value.contains(['T', 't']) {
+            refused.push("BDAY (has a time part; vCard 3.0 dates have none)".to_owned());
+            return false;
+        }
+        if let Some(date) = birthday::parse_property(property) {
+            let (value, omit) = date.vcard_value(Version::V3);
+            property.value = value;
+            if let Some((param, placeholder)) = omit {
+                property.set_param(param, vec![placeholder.to_owned()]);
+            }
         }
     }
     if name == "GEO" {
@@ -756,12 +810,22 @@ mod tests {
         for name in ["GENDER", "LANG", "CLIENTPIDMAP"] {
             assert!(items.contains(name), "{items}");
         }
+        // ...and so is an anniversary with a time of day, which no Apple date
+        // can carry.
+        assert!(items.contains("ANNIVERSARY (has a time part"), "{items}");
         let mut representable = card;
         representable
             .properties
             .retain(|p| !(p.is("GENDER") || p.is("LANG") || p.is("CLIENTPIDMAP")));
         if let Some(org) = representable.properties.iter_mut().find(|p| p.is("ORG")) {
             org.remove_param("SORT-AS");
+        }
+        if let Some(anniversary) = representable
+            .properties
+            .iter_mut()
+            .find(|p| p.is("ANNIVERSARY"))
+        {
+            anniversary.value = "20090808".to_owned();
         }
         let v3 = convert(&representable, Version::V3).unwrap();
         assert_eq!(v3.version, Version::V3);
@@ -779,6 +843,23 @@ mod tests {
         let tel = v3.find("TEL").unwrap();
         assert!(tel.has_type("PREF"));
         assert!(tel.param("PREF").is_none());
+        assert_eq!(
+            tel.value, "+1-418-656-9254 ext. 102",
+            "a tel: URI is a number in 3.0"
+        );
+        assert!(tel.param("VALUE").is_none());
+        let kind_error = convert(
+            &card_with(Version::V4, &[("FN", "x"), ("KIND", "org")]),
+            Version::V3,
+        )
+        .unwrap_err();
+        assert!(kind_error.to_string().contains("KIND"), "{kind_error}");
+        let group_kind = convert(
+            &card_with(Version::V4, &[("FN", "x"), ("KIND", "group")]),
+            Version::V3,
+        )
+        .unwrap();
+        assert_eq!(group_kind.find(apple::KIND).unwrap().value, "group");
         let email = v3.find("EMAIL").unwrap();
         assert!(email.has_type("INTERNET"));
         let photo = v3.find("PHOTO").unwrap();
@@ -800,7 +881,18 @@ mod tests {
         let label = v3.find("LABEL").unwrap();
         assert_eq!(label.group, v3.find("ADR").unwrap().group);
         assert!(label.has_type("work"));
-        assert_eq!(v3.find(apple::KIND).unwrap().value, "individual");
+        assert!(
+            v3.find(apple::KIND).is_none(),
+            "individual is the default and says nothing"
+        );
+    }
+
+    fn card_with(version: Version, properties: &[(&str, &str)]) -> VCard {
+        let mut card = VCard::new(version);
+        for (name, value) in properties {
+            card.properties.push(Property::new(*name, *value));
+        }
+        card
     }
 
     #[test]
@@ -824,9 +916,11 @@ mod tests {
         let input = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A\r\nN:A;B;;;\r\nSORT-STRING:B\r\nitem1.ADR;TYPE=HOME:;;1 Way;Town;;;\r\nitem1.LABEL;TYPE=HOME:1 Way\\nTown\r\nEND:VCARD\r\n";
         let v4 = convert(&VCard::parse(input).unwrap(), Version::V4).unwrap();
         assert_eq!(v4.find("N").unwrap().param_values("SORT-AS"), vec!["B"]);
+        // The RFC 6350 §6.3.1 example keeps backslash escapes inside the
+        // parameter, so the 3.0 value moves verbatim.
         assert_eq!(
             v4.find("ADR").unwrap().param_values("LABEL"),
-            vec!["1 Way\nTown"]
+            vec!["1 Way\\nTown"]
         );
         assert!(v4.find("LABEL").is_none());
         assert!(v4.find("SORT-STRING").is_none());
@@ -834,8 +928,45 @@ mod tests {
         assert_eq!(back.find("SORT-STRING").unwrap().value, "B");
         let label = back.find("LABEL").unwrap();
         assert_eq!(label.group.as_deref(), Some("item1"));
-        assert_eq!(label.value, "1 Way\\nTown");
+        assert_eq!(label.value, "1 Way\\nTown", "not double-escaped");
         assert!(label.has_type("HOME"));
+        // The RFC example card's LABEL parameter downgrades to what Apple shows.
+        let rfc = VCard::parse(fixtures::RFC_V4).unwrap();
+        let mut adr_only = card_with(Version::V4, &[("FN", "x")]);
+        adr_only.properties.push(rfc.find("ADR").unwrap().clone());
+        let down = convert(&adr_only, Version::V3).unwrap();
+        assert_eq!(
+            down.find("LABEL").unwrap().value,
+            "Simon Perreault\\n2875 boul. Laurier\\, suite D2-630\\nQuebec, QC, Canada\\nG1V 2M2"
+        );
+        // SORT-AS with two values has no single SORT-STRING and is refused.
+        let mut two_sort = card_with(Version::V4, &[("FN", "x")]);
+        two_sort
+            .properties
+            .push(Property::new("N", "A;B;;;").with_param("SORT-AS", &["A", "B"]));
+        assert!(
+            convert(&two_sort, Version::V3)
+                .unwrap_err()
+                .to_string()
+                .contains("SORT-AS with several values")
+        );
+        // A time of day survives an upgrade in basic form.
+        let timed = convert(
+            &VCard::parse(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nBDAY:1996-04-15T09:00:00Z\r\nEND:VCARD\r\n",
+            )
+            .unwrap(),
+            Version::V4,
+        )
+        .unwrap();
+        assert_eq!(timed.find("BDAY").unwrap().value, "19960415T090000Z");
+        // An unlabelled, untyped relation gets Apple's Other label.
+        let mut related = card_with(Version::V4, &[("FN", "x")]);
+        related
+            .properties
+            .push(Property::new("RELATED", "Pat").with_param("VALUE", &["text"]));
+        let down = convert(&related, Version::V3).unwrap();
+        assert_eq!(down.find(apple::LABEL).unwrap().value, "_$!<Other>!$_");
     }
 
     #[test]

@@ -49,13 +49,24 @@ impl PropertyView {
                 .or_default()
                 .extend(param.texts().map(ToOwned::to_owned));
         }
+        // Embedded media is reported by size, not repeated: `vcard` already
+        // carries the bytes, and a listing of 100 cards with photos would
+        // otherwise double in size for no consumer.
+        let value = if is_inline_media(property) {
+            PropertyValue::Text(format!(
+                "<{} base64 bytes omitted; see photo or vcard>",
+                property.value.trim().len()
+            ))
+        } else {
+            property
+                .decode(registry::value_kind(&property.name, version))
+                .simplified()
+        };
         Self {
             name: property.name.to_ascii_uppercase(),
             group: property.group.clone(),
             params,
-            value: property
-                .decode(registry::value_kind(&property.name, version))
-                .simplified(),
+            value,
         }
     }
 
@@ -388,7 +399,7 @@ pub fn view(card: &VCard) -> ContactView {
 
 fn view_contact_points(card: &VCard, view: &mut ContactView) {
     view.email_entries = entries(card, "EMAIL", ValueKind::Text, Some("mailto:"));
-    view.phone_entries = entries(card, "TEL", ValueKind::Raw, None);
+    view.phone_entries = entries(card, "TEL", ValueKind::Text, None);
     view.impp = entries(card, "IMPP", ValueKind::Raw, None);
     view.urls = entries(card, "URL", ValueKind::Raw, None);
     view.emails = view
@@ -512,7 +523,19 @@ fn base64_decoded_len(data: &str) -> usize {
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
     let padding = data.iter().rev().take_while(|byte| **byte == b'=').count();
-    (data.len() / 4) * 3 - padding.min(2)
+    (data.len() * 3 / 4).saturating_sub(padding.min(2))
+}
+
+/// Whether a media property embeds its data rather than referencing it.
+fn is_inline_media(property: &super::Property) -> bool {
+    registry::is_media(&property.name)
+        && (property.param_values("ENCODING").iter().any(|encoding| {
+            encoding.eq_ignore_ascii_case("b") || encoding.eq_ignore_ascii_case("base64")
+        }) || property
+            .value
+            .trim_start()
+            .get(..5)
+            .is_some_and(|head| head.eq_ignore_ascii_case("data:")))
 }
 
 fn decode_components(property: &super::Property, kind: ValueKind) -> Vec<String> {
@@ -549,10 +572,15 @@ fn entries(card: &VCard, name: &str, kind: ValueKind, strip_prefix: Option<&str>
                     .collect::<Vec<_>>()
                     .join(";"),
             };
+            // Byte-indexed on a caller-supplied string: `get` rather than a
+            // slice, so a multibyte character under the prefix length cannot
+            // panic (and, with `panic = "abort"`, take the server down).
             let value = match strip_prefix {
                 Some(prefix)
-                    if value.len() > prefix.len()
-                        && value[..prefix.len()].eq_ignore_ascii_case(prefix) =>
+                    if value
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+                        && value.len() > prefix.len() =>
                 {
                     value[prefix.len()..].to_owned()
                 }
@@ -1008,12 +1036,70 @@ fn validate_property_lists(patch: &ContactPatch) -> Result<(), VcardError> {
             )));
         }
         // Shape and name errors surface now rather than after the GET.
-        property
+        let encoded = property
             .to_property(Version::V4)
             .or_else(|error| match error {
                 VcardError::Unrepresentable { .. } => property.to_property(Version::V3),
                 other => Err(other),
             })?;
+        validate_property_view(property, &encoded)?;
+    }
+    Ok(())
+}
+
+/// The invariants typed fields enforce, applied to the structured interface:
+/// `FN` stays non-empty, sizes are capped, and embedded media is base64.
+fn validate_property_view(
+    view: &PropertyView,
+    encoded: &super::Property,
+) -> Result<(), VcardError> {
+    let name = encoded.name.as_str();
+    if name == "FN" && encoded.value.trim().is_empty() {
+        return Err(VcardError::Invalid(
+            "FN cannot be empty; a vCard requires a display name".to_owned(),
+        ));
+    }
+    let max = if registry::is_media(name) {
+        MAX_MEDIA_BYTES
+    } else if name == "NOTE" {
+        MAX_NOTE_BYTES
+    } else {
+        MAX_FIELD_BYTES
+    };
+    if encoded.value.len() > max {
+        return Err(VcardError::Invalid(format!(
+            "`set_properties` value for {name} exceeds {max} bytes"
+        )));
+    }
+    for (param_name, values) in &view.params {
+        if values.iter().any(|value| value.len() > MAX_FIELD_BYTES) {
+            return Err(VcardError::Invalid(format!(
+                "`set_properties` parameter {param_name} on {name} exceeds {MAX_FIELD_BYTES} bytes"
+            )));
+        }
+    }
+    if is_inline_media(encoded) {
+        let data = encoded
+            .value
+            .trim()
+            .split_once(',')
+            .filter(|_| {
+                encoded
+                    .value
+                    .trim_start()
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("data:"))
+            })
+            .map_or_else(|| encoded.value.trim(), |(_, data)| data);
+        if data.is_empty()
+            || !data
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+        {
+            return Err(VcardError::Invalid(format!(
+                "`set_properties` {name} embeds data that is not base64"
+            )));
+        }
     }
     Ok(())
 }
@@ -1188,6 +1274,15 @@ mod tests {
         assert!(photo.inline_bytes.unwrap() > 0);
         assert_eq!(view.rev.as_deref(), Some("20260430T030520Z"));
         assert_eq!(view.properties.len(), card.properties.len());
+        let photo_view = view
+            .properties
+            .iter()
+            .find(|property| property.name == "PHOTO")
+            .unwrap();
+        assert!(
+            matches!(&photo_view.value, PropertyValue::Text(text) if text.contains("base64 bytes omitted")),
+            "embedded media is reported by size in properties"
+        );
         let unknown = view
             .properties
             .iter()
@@ -1205,6 +1300,80 @@ mod tests {
             .unwrap();
         assert_eq!(adr.group.as_deref(), Some("item3"));
         assert_eq!(adr.params.get("TYPE").unwrap(), &vec!["PREF".to_owned()]);
+    }
+
+    /// A non-ASCII address shorter than `mailto:` once panicked on a byte
+    /// slice, and the release profile aborts on panic.
+    #[test]
+    fn non_ascii_contact_points_and_short_media_do_not_panic() {
+        let input = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:联\r\nEMAIL:联系人@example.test\r\nEMAIL:联@x\r\nTEL:＋６５\r\nURL:见\r\nPHOTO;ENCODING=b:==\r\nLOGO:data:image/jpeg;base64,=\r\nEND:VCARD\r\n";
+        let view = view(&VCard::parse(input).unwrap());
+        assert_eq!(view.emails, vec!["联系人@example.test", "联@x"]);
+        assert_eq!(view.phones, vec!["＋６５"]);
+        assert_eq!(view.photo.unwrap().inline_bytes, Some(0));
+        let mailto = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nEMAIL:MAILTO:a@b.test\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        assert_eq!(super::view(&mailto).emails, vec!["a@b.test"]);
+    }
+
+    #[test]
+    fn set_properties_keep_the_typed_invariants() {
+        let property = |name: &str, value: PropertyValue| PropertyView {
+            name: name.to_owned(),
+            group: None,
+            params: BTreeMap::new(),
+            value,
+        };
+        let check = |view: PropertyView| {
+            validate(
+                &ContactPatch {
+                    set_properties: vec![view],
+                    ..ContactPatch::default()
+                },
+                false,
+            )
+        };
+        assert!(check(property("FN", PropertyValue::Text(String::new()))).is_err());
+        assert!(
+            check(property(
+                "N",
+                PropertyValue::List((0..8).map(|i| i.to_string()).collect())
+            ))
+            .is_err()
+        );
+        assert!(
+            check(property(
+                "NOTE",
+                PropertyValue::Text("x".repeat(MAX_NOTE_BYTES + 1))
+            ))
+            .is_err()
+        );
+        assert!(
+            check(property(
+                "TITLE",
+                PropertyValue::Text("x".repeat(MAX_FIELD_BYTES + 1))
+            ))
+            .is_err()
+        );
+        assert!(
+            check(property(
+                "PHOTO",
+                PropertyValue::Text(
+                    "data:image/jpeg;base64,<12 base64 bytes omitted; see photo or vcard>".into()
+                )
+            ))
+            .is_err()
+        );
+        assert!(
+            check(property(
+                "PHOTO",
+                PropertyValue::Text("data:image/jpeg;base64,/9j/4QC+".into())
+            ))
+            .is_ok()
+        );
+        assert!(check(property("X-OK", PropertyValue::Text("fine".into()))).is_ok());
     }
 
     #[test]

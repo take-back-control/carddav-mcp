@@ -323,6 +323,12 @@ cargo test --all-features --locked
   `typed::Patch<T>` deserializer plus `#[serde(default)]` is what keeps
   "omit = keep, null = clear" true, and `patch_distinguishes_omitted_null_and_value`
   pins it. A field added without `#[serde(default)]` becomes required.
+- **Byte-indexing a caller-supplied string is a crash, and the release
+  profile aborts on panic.** `value[..7]` on a stored `EMAIL:联@x` killed the
+  process in review, and `list_contacts` would have re-killed it on every
+  listing that included the card. Use `get(..n)` / `strip_prefix` on anything
+  read from a card or a request; the independent review found it, the suite
+  did not, because no fixture had a non-ASCII contact point.
 - Clippy here is `pedantic` + `nursery`, so `too_many_lines` fires at 100 and
   `panic` is denied outside test modules that allow it. A rule-table function
   (version conversion) has to be split by concern rather than allowed; it cost
