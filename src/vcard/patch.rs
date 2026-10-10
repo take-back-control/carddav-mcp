@@ -350,7 +350,17 @@ fn apply_structured(
                 properties,
                 &mut ctx.touched,
             ),
-            "KIND" => replace(card, &["KIND", apple::KIND], properties, &mut ctx.touched),
+            "KIND" => {
+                // The same rule as the typed field: a 3.0 card stores only
+                // `group`, and a write that would store nothing is refused.
+                if ctx.version == Version::V3 && properties.is_empty() {
+                    return Err(VcardError::Unrepresentable {
+                        version: Version::V3,
+                        items: "KIND (vCard 3.0 cards carry only KIND:group, as X-ADDRESSBOOKSERVER-KIND)".to_owned(),
+                    });
+                }
+                replace(card, &["KIND", apple::KIND], properties, &mut ctx.touched);
+            }
             "MEMBER" => replace(
                 card,
                 &["MEMBER", apple::MEMBER],
@@ -1307,6 +1317,22 @@ mod tests {
                 .iter()
                 .any(|p| p.is("LABEL") && p.in_group("item9"))
         );
+        // Replacing the address again takes its grouped LABEL with it, like
+        // X-ABLabel and X-ABADR, while item9's stays.
+        apply(
+            &mut card,
+            &set("ADR", &[("TYPE", &["home"])], ";;2 Way;Town;;;"),
+            now(),
+        )
+        .unwrap();
+        assert_eq!(card.find_all("LABEL").count(), 1);
+        assert!(
+            card.properties
+                .iter()
+                .any(|p| p.is("LABEL") && p.in_group("item9"))
+        );
+        let error = apply(&mut card, &set("KIND", &[], "individual"), now()).unwrap_err();
+        assert!(error.to_string().contains("KIND"), "{error}");
         assert!(
             card.find(apple::ADR_COUNTRY).is_none(),
             "the old address group's X-ABADR went with it"

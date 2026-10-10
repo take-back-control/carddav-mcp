@@ -126,8 +126,9 @@ pub mod apple {
     pub const LABEL_PREFIX: &str = "_$!<";
     pub const LABEL_SUFFIX: &str = ">!$_";
     /// Group-companion properties: removed with the last real property of
-    /// their group and otherwise never touched.
-    pub const COMPANIONS: &[&str] = &[LABEL, ADR_COUNTRY];
+    /// their group and otherwise never touched. A grouped vCard 3.0 `LABEL`
+    /// belongs to the `ADR` in its group the same way.
+    pub const COMPANIONS: &[&str] = &[LABEL, ADR_COUNTRY, "LABEL"];
 
     /// Decode `_$!<Friend>!$_` to `Friend`; other labels are returned as-is.
     pub fn decode_label(label: &str) -> &str {
