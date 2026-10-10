@@ -2,6 +2,39 @@
 
 This project follows semantic versioning.
 
+## [0.2.0] - 2026-10-10
+
+### Changed
+
+- `update_contact` patches the stored card instead of rebuilding it from the
+  input. Before, every property the input did not know (`BDAY`, `PHOTO`,
+  `ADR`, `X-ABRELATEDNAMES`, every extension) was erased on each update.
+  Omitted fields now keep their stored value, `null` removes a field, and a
+  property the call does not name is preserved byte for byte. `N` and `ORG`
+  are patched by component.
+- Contacts are returned with the full typed model (names, nicknames, typed
+  emails/phones/IMPP/URLs with labels, addresses, organization units, role,
+  anniversary, gender, kind, categories, languages, related people, photo
+  metadata, `REV`) and a lossless `properties` list beside the raw `vcard`.
+  `birthday` is now normalized to `YYYY-MM-DD` / `--MM-DD` rather than the
+  raw `BDAY` value.
+
+### Added
+
+- Birthday and anniversary on create and update, as `YYYY-MM-DD` or `--MM-DD`.
+  vCard 4.0 stores the RFC 6350 basic form; vCard 3.0 stores the extended
+  form and, for an unknown year, Apple's `X-APPLE-OMIT-YEAR` marker, which
+  the reader now also understands (it used to read year 1604).
+- Every RFC 6350 and RFC 2426 property: typed fields for the common ones, and
+  `set_properties` / `remove_properties` for the rest, extensions included.
+  `docs/vcard-inventory.md` lists each one.
+- vCard 3.0 output by default, 4.0 on request (`contact.version`), and
+  explicit conversion of a stored card in either direction. Conversion refuses
+  by name whatever the target cannot represent instead of dropping it.
+- A lossless vCard parser: groups, quoted and RFC 6868 parameters, folded
+  parameters, bare-LF input, nested `AGENT` cards, and byte-identical
+  re-serialization of untouched properties.
+
 ## [0.1.7] - 2026-10-07
 
 ### Fixed

@@ -36,6 +36,12 @@ CARDDAV_MCP_DCR_CLIENT_ID=<your-dcr-client-id>
 - upcoming birthdays
 - create / update / delete contacts
 
+Contacts are vCards. `src/vcard/` holds the lossless model (3.0 and 4.0), the
+property inventory, the version converter and the patch applier; `mcp.rs`
+only maps tool input to it. `docs/vcard-inventory.md` is the field-by-field
+account and changes with `src/vcard/registry.rs`. Create writes 3.0 unless
+asked for 4.0; update patches the stored card and keeps its version.
+
 Keep the HTTP/OAuth/session/Dockerfile/CI identical in shape; only the backend
 client + tool list change. Self-contained repo (no third shared-crate repo).
 
@@ -293,6 +299,42 @@ cargo test --all-features --locked
   the PR open**, and send one line saying it was an incident and what was
   broken. A defect found in review or by a mutation is not an incident however
   real. Closing an unreviewed incident fix is what turns a debt into a fact.
+- **A write tool that rebuilds a record from its own input erases everything
+  the input does not model.** `update_contact` regenerated the vCard from
+  `ContactInput`, so every update dropped `BDAY`, `PHOTO`, `ADR`,
+  `X-ABRELATEDNAMES` and every extension, and no test noticed because every
+  fixture was a card the input could express. Patch the parsed record; give
+  each typed field exactly one property it owns; pin it with a fixture richer
+  than the input (`fixtures::APPLE_V3`) and assert the untouched lines are
+  identical. The old behaviour *was* that mutation and all 115 tests were
+  green on it; the same mutation fails 7 of 164 now (measured 2026-10-10).
+- Apple writes a year-less birthday as `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15`.
+  Parsing the value alone yields year 1604 and an age of 422; parse dates from
+  the property so the parameter is seen (`birthday::parse_property`).
+- RFC 6350 dates are basic ISO (`19960415`, `--0415`); RFC 2426 dates are
+  extended (`1996-04-15`) and have no year-less form at all, hence the Apple
+  marker. Any date written to a card must be rendered per version, and any
+  fixture for one has to exist in both versions.
+- Stalwart serves bare-`LF` vCards and Apple folds inside the parameter list
+  (`PHOTO;X-ABCROP-RECTANGLE="...";` then ` TYPE=JPEG;ENCODING=b:`). Unfold
+  before splitting parameters, and accept `LF` as well as `CRLF`.
+- Omitted and `null` are different patch instructions and serde does not
+  distinguish them by default: `Option<T>` reads both as `None`. The
+  `typed::Patch<T>` deserializer plus `#[serde(default)]` is what keeps
+  "omit = keep, null = clear" true, and `patch_distinguishes_omitted_null_and_value`
+  pins it. A field added without `#[serde(default)]` becomes required.
+- **Byte-indexing a caller-supplied string is a crash, and the release
+  profile aborts on panic.** `value[..7]` on a stored `EMAIL:联@x` killed the
+  process in review, and `list_contacts` would have re-killed it on every
+  listing that included the card. Use `get(..n)` / `strip_prefix` on anything
+  read from a card or a request; the independent review found it, the suite
+  did not, because no fixture had a non-ASCII contact point.
+- Clippy here is `pedantic` + `nursery`, so `too_many_lines` fires at 100 and
+  `panic` is denied outside test modules that allow it. A rule-table function
+  (version conversion) has to be split by concern rather than allowed; it cost
+  a cycle on 2026-10-10. Run `cargo +stable clippy` before pushing: the pinned
+  1.93 toolchain passed a suite that stable 1.99 failed on `assert_is_empty`,
+  which cost the PR its first CI run the same day.
 - Loopback redirect URIs cannot be matched by exact string equality. A native
   client binds a random ephemeral port per session, and RFC 8252 §7.3 requires
   the server to accept any port for a loopback entry. Relax the port only for

@@ -13,6 +13,7 @@ use rand::RngCore as _;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ServerCapabilities, ServerInfo};
+use rmcp::schemars::JsonSchema;
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
@@ -24,15 +25,17 @@ use crate::birthday;
 use crate::carddav_client::{CardDavClient, CardDavError, DavContact};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
+use crate::vcard::typed::{self, ContactPatch, ContactView};
+use crate::vcard::{VCard, VcardError, Version, patch as vcard_patch};
 
 const MAX_CONTACT_LIMIT: usize = 100;
 /// Widest birthday window. A year covers every card exactly once, so anything
 /// larger would repeat rather than reveal.
 const MAX_BIRTHDAY_DAYS: u32 = 366;
+/// Cap on a card this service creates, and on how much an update may grow a
+/// stored card. A stored card larger than this (a photo) is still updatable:
+/// the cap is on growth, not on the card.
 const MAX_VCARD_BYTES: usize = 256 * 1024;
-const MAX_CONTACT_FIELD_BYTES: usize = 4096;
-const MAX_NOTE_BYTES: usize = 64 * 1024;
-const MAX_MULTI_VALUES: usize = 64;
 
 #[derive(Clone)]
 pub struct CardDavMcpService {
@@ -127,6 +130,16 @@ fn missing_identity_err() -> ErrorData {
 
 fn missing_token_err() -> ErrorData {
     ErrorData::internal_error("no access token in request context", None)
+}
+
+fn map_vcard_err(error: VcardError) -> ErrorData {
+    let message = match error {
+        VcardError::Unrepresentable { version, items } => format!(
+            "not representable in vCard {version}: {items}. Remove them with `remove_properties`, or keep the stored version."
+        ),
+        other => other.to_string(),
+    };
+    ErrorData::invalid_params(message, None)
 }
 
 fn map_carddav_err(error: CardDavError) -> ErrorData {
@@ -237,29 +250,22 @@ pub struct SearchContactsParams {
     pub limit: usize,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactSummary {
     pub href: String,
     pub etag: Option<String>,
-    pub uid: Option<String>,
-    pub full_name: Option<String>,
-    pub given_name: Option<String>,
-    pub family_name: Option<String>,
-    pub emails: Vec<String>,
-    pub phones: Vec<String>,
-    pub organization: Option<String>,
-    pub title: Option<String>,
-    pub note: Option<String>,
-    /// `BDAY` as the card stores it. Present so a caller never parses a vCard
-    /// for one date; see `upcoming_birthdays` for the window query, which is
-    /// what turns four paged calls into one.
-    pub birthday: Option<String>,
-    pub has_photo: bool,
-    /// Original vCard, retained so callers can inspect fields outside the common summary.
+    /// Typed fields plus every property, lossless, under `properties`.
+    #[serde(flatten)]
+    pub contact: ContactView,
+    /// Set when the stored card is not a vCard this server can parse; the
+    /// typed fields are then empty and only `vcard` is meaningful.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_error: Option<String>,
+    /// Original vCard text as stored.
     pub vcard: String,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct UpcomingBirthdaysParams {
     /// Days ahead to include. Today is day 0 and the last day is included, so
     /// 14 covers today plus the next fourteen days. Defaults to 14, capped at 366.
@@ -278,7 +284,7 @@ const fn default_birthday_days() -> u32 {
     14
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct UpcomingBirthday {
     pub href: String,
     pub uid: Option<String>,
@@ -297,7 +303,7 @@ pub struct UpcomingBirthday {
     pub turning: Option<i32>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct UpcomingBirthdaysResult {
     /// Sorted by `days_until`, then by name.
     pub birthdays: Vec<UpcomingBirthday>,
@@ -310,44 +316,36 @@ pub struct UpcomingBirthdaysResult {
     /// from `birthdays` rather than failing the call, so a non-zero count here
     /// is the only signal that the answer is incomplete.
     pub unparseable_birthdays: usize,
+    /// Cards that are not parseable vCards at all, also omitted.
+    pub unparseable_cards: usize,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactsResult {
     pub contacts: Vec<ContactSummary>,
 }
 
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-pub struct ContactInput {
-    /// Optional stable vCard UID. Generated on create; preserved on update when omitted.
-    #[serde(default)]
-    pub uid: Option<String>,
-    /// Display name (vCard FN). Required and must not be empty.
+/// A contact to create: a display name plus any of the update fields. Every
+/// field other than `full_name` is optional; omitted fields are simply absent
+/// from the new card.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NewContact {
+    /// Display name (vCard `FN`). Required.
     pub full_name: String,
-    #[serde(default)]
-    pub given_name: Option<String>,
-    #[serde(default)]
-    pub family_name: Option<String>,
-    #[serde(default)]
-    pub emails: Vec<String>,
-    #[serde(default)]
-    pub phones: Vec<String>,
-    #[serde(default)]
-    pub organization: Option<String>,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
+    #[serde(flatten)]
+    pub fields: ContactPatch,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateContactParams {
     /// Address-book href returned by `list_address_books`.
     pub addressbook_href: String,
-    pub contact: ContactInput,
+    /// The contact. `version` selects vCard 3.0 (default, what Apple and
+    /// most `CardDAV` clients expect) or 4.0 (RFC 6350).
+    pub contact: NewContact,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct UpdateContactParams {
     /// Contact href returned by `list_contacts` or `search_contacts`.
     pub contact_href: String,
@@ -355,10 +353,12 @@ pub struct UpdateContactParams {
     /// `ETag` is fetched first.
     #[serde(default)]
     pub etag: Option<String>,
-    pub contact: ContactInput,
+    /// Fields to change. Omitted fields keep their stored value, `null`
+    /// removes a field, and every property not named is preserved as stored.
+    pub contact: ContactPatch,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DeleteContactParams {
     /// Contact href returned by `list_contacts` or `search_contacts`.
     pub contact_href: String,
@@ -367,11 +367,13 @@ pub struct DeleteContactParams {
     pub etag: Option<String>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactWriteResult {
     pub href: String,
     pub etag: Option<String>,
     pub uid: String,
+    /// vCard version of the card as written.
+    pub version: Version,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -573,6 +575,7 @@ impl CardDavMcpService {
             let mut birthdays = Vec::new();
             let mut scanned = 0usize;
             let mut unparseable = 0usize;
+            let mut unparseable_cards = 0usize;
             for href in hrefs {
                 let contacts = self
                     .carddav
@@ -581,11 +584,14 @@ impl CardDavMcpService {
                     .map_err(map_carddav_err)?;
                 for contact in contacts {
                     scanned += 1;
-                    let parsed = parse_vcard(&contact.vcard);
-                    let Some(raw) = parsed.birthday else {
+                    let Ok(card) = VCard::parse(&contact.vcard) else {
+                        unparseable_cards += 1;
                         continue;
                     };
-                    let Some(bday) = birthday::parse_bday(&raw) else {
+                    let Some(property) = card.find("BDAY") else {
+                        continue;
+                    };
+                    let Some(bday) = birthday::parse_property(property) else {
                         unparseable += 1;
                         continue;
                     };
@@ -599,8 +605,8 @@ impl CardDavMcpService {
                     let next = today + chrono::Duration::days(i64::from(days_until));
                     birthdays.push(UpcomingBirthday {
                         href: contact.href,
-                        uid: parsed.uid,
-                        full_name: parsed.full_name,
+                        uid: card.text("UID"),
+                        full_name: card.text("FN"),
                         month_day: format!("{:02}-{:02}", bday.month, bday.day),
                         birthday: bday.raw.clone(),
                         days_until,
@@ -621,6 +627,7 @@ impl CardDavMcpService {
                 days: params.days,
                 contacts_scanned: scanned,
                 unparseable_birthdays: unparseable,
+                unparseable_cards,
             })
         }
         .instrument(span.clone())
@@ -715,7 +722,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact in an address book. The write is protected with If-None-Match.",
+        description = "Create a contact in an address book as vCard 3.0 (default) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The write is protected with If-None-Match.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -736,11 +743,22 @@ impl CardDavMcpService {
         let span = make_tool_span("create_contact", &user, Some(&resource));
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
-            validate_contact_input(&params.contact)?;
+            let mut fields = params.contact.fields;
+            fields.full_name = Some(params.contact.full_name);
+            let version = fields.version.unwrap_or(Version::V3);
+            typed::validate(&fields, true).map_err(map_vcard_err)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let uid = params.contact.uid.clone().unwrap_or_else(generate_uid);
-            validate_uid(&uid)?;
-            let vcard = build_vcard(&params.contact, &uid)?;
+            let uid = fields.uid.clone().unwrap_or_else(generate_uid);
+            typed::validate_uid(&uid).map_err(map_vcard_err)?;
+            let card =
+                vcard_patch::create(&fields, version, &uid, Utc::now()).map_err(map_vcard_err)?;
+            let vcard = card.serialize();
+            if vcard.len() > MAX_VCARD_BYTES {
+                return Err(ErrorData::invalid_params(
+                    format!("generated vCard exceeds {MAX_VCARD_BYTES} bytes"),
+                    None,
+                ));
+            }
             let written = self
                 .carddav
                 .create_contact(&token.0, &params.addressbook_href, &uid, &vcard)
@@ -750,6 +768,7 @@ impl CardDavMcpService {
                 href: written.href,
                 etag: written.etag,
                 uid,
+                version,
             })
         }
         .instrument(span.clone())
@@ -768,7 +787,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Replace a contact's common vCard fields while preserving its UID. Uses ETag concurrency control.",
+        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. Birthday takes YYYY-MM-DD or --MM-DD. The card keeps its vCard version unless `contact.version` asks for a conversion, which refuses rather than drops unrepresentable properties. Uses ETag concurrency control.",
         annotations(
             title = "Update contact",
             read_only_hint = false,
@@ -789,38 +808,27 @@ impl CardDavMcpService {
         let span = make_tool_span("update_contact", &user, Some(&resource));
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
-            validate_contact_input(&params.contact)?;
+            // Everything that can be rejected is rejected here, before the
+            // card is fetched, so a bad input never reaches a PUT.
+            typed::validate(&params.contact, false).map_err(map_vcard_err)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
             let existing = self
                 .carddav
                 .get_contact(&token.0, &params.contact_href)
                 .await
                 .map_err(map_carddav_err)?;
-            let existing_uid = parse_vcard(&existing.vcard).uid.ok_or_else(|| {
-                ErrorData::invalid_params("existing vCard has no UID; refusing replacement", None)
-            })?;
-            if params
-                .contact
-                .uid
-                .as_ref()
-                .is_some_and(|uid| uid != &existing_uid)
-            {
-                return Err(ErrorData::invalid_params(
-                    "contact UID cannot be changed during update",
-                    None,
-                ));
-            }
-            let vcard = build_vcard(&params.contact, &existing_uid)?;
+            let plan = plan_update(&existing.vcard, &params.contact, Utc::now())?;
             let etag = params.etag.as_deref().or(existing.etag.as_deref());
             let written = self
                 .carddav
-                .update_contact(&token.0, &params.contact_href, etag, &vcard)
+                .update_contact(&token.0, &params.contact_href, etag, &plan.vcard)
                 .await
                 .map_err(map_carddav_err)?;
             structured_result(&ContactWriteResult {
                 href: written.href,
                 etag: written.etag,
-                uid: existing_uid,
+                uid: plan.uid,
+                version: plan.version,
             })
         }
         .instrument(span.clone())
@@ -921,192 +929,73 @@ fn href_id(href: &str) -> String {
         .to_owned()
 }
 
+/// The card an update will PUT, with its UID and version.
+#[derive(Debug)]
+struct UpdatePlan {
+    vcard: String,
+    uid: String,
+    version: Version,
+}
+
+/// Everything `update_contact` decides between the GET and the PUT, kept
+/// free of I/O so the refusals (unparseable stored card, UID change, growth
+/// cap) are testable without a DAV server.
+fn plan_update(
+    stored: &str,
+    patch: &ContactPatch,
+    now: chrono::DateTime<Utc>,
+) -> Result<UpdatePlan, ErrorData> {
+    let mut card = VCard::parse(stored).map_err(|error| {
+        ErrorData::invalid_params(
+            format!("stored card is not a vCard this server can modify safely: {error}"),
+            None,
+        )
+    })?;
+    let uid = card
+        .text("UID")
+        .map(|uid| uid.trim().to_owned())
+        .filter(|uid| !uid.is_empty())
+        .ok_or_else(|| {
+            ErrorData::invalid_params("existing vCard has no UID; refusing replacement", None)
+        })?;
+    if patch.uid.as_ref().is_some_and(|given| given != &uid) {
+        return Err(ErrorData::invalid_params(
+            "contact UID cannot be changed during update",
+            None,
+        ));
+    }
+    vcard_patch::apply(&mut card, patch, now).map_err(map_vcard_err)?;
+    let vcard = card.serialize();
+    if vcard.len() > stored.len() + MAX_VCARD_BYTES {
+        return Err(ErrorData::invalid_params(
+            format!("update would grow the vCard by more than {MAX_VCARD_BYTES} bytes"),
+            None,
+        ));
+    }
+    Ok(UpdatePlan {
+        vcard,
+        uid,
+        version: card.version,
+    })
+}
+
 fn contact_summary(contact: DavContact) -> ContactSummary {
-    let parsed = parse_vcard(&contact.vcard);
-    ContactSummary {
-        href: contact.href,
-        etag: contact.etag,
-        uid: parsed.uid,
-        full_name: parsed.full_name,
-        given_name: parsed.given_name,
-        family_name: parsed.family_name,
-        emails: parsed.emails,
-        phones: parsed.phones,
-        organization: parsed.organization,
-        title: parsed.title,
-        note: parsed.note,
-        birthday: parsed.birthday,
-        has_photo: parsed.has_photo,
-        vcard: contact.vcard,
+    match VCard::parse(&contact.vcard) {
+        Ok(card) => ContactSummary {
+            href: contact.href,
+            etag: contact.etag,
+            contact: typed::view(&card),
+            parse_error: None,
+            vcard: contact.vcard,
+        },
+        Err(error) => ContactSummary {
+            href: contact.href,
+            etag: contact.etag,
+            contact: ContactView::default(),
+            parse_error: Some(error.to_string()),
+            vcard: contact.vcard,
+        },
     }
-}
-
-#[derive(Default)]
-struct ParsedVcard {
-    uid: Option<String>,
-    full_name: Option<String>,
-    given_name: Option<String>,
-    family_name: Option<String>,
-    emails: Vec<String>,
-    phones: Vec<String>,
-    organization: Option<String>,
-    title: Option<String>,
-    note: Option<String>,
-    birthday: Option<String>,
-    has_photo: bool,
-}
-
-fn parse_vcard(vcard: &str) -> ParsedVcard {
-    let mut parsed = ParsedVcard::default();
-    for line in unfold_vcard_lines(vcard) {
-        let Some((head, raw_value)) = line.split_once(':') else {
-            continue;
-        };
-        let property = head
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        let value = unescape_vcard_text(raw_value);
-        match property.as_str() {
-            "UID" => parsed.uid = Some(value),
-            "FN" => parsed.full_name = Some(value),
-            "N" => {
-                let mut parts = raw_value.split(';').map(unescape_vcard_text);
-                parsed.family_name = parts.next().filter(|part| !part.is_empty());
-                parsed.given_name = parts.next().filter(|part| !part.is_empty());
-            }
-            "EMAIL" => parsed
-                .emails
-                .push(value.strip_prefix("mailto:").unwrap_or(&value).to_owned()),
-            "TEL" => parsed
-                .phones
-                .push(value.strip_prefix("tel:").unwrap_or(&value).to_owned()),
-            "ORG" => {
-                parsed.organization = value.split(';').next().map(ToOwned::to_owned);
-            }
-            "TITLE" => parsed.title = Some(value),
-            "NOTE" => parsed.note = Some(value),
-            "BDAY" => parsed.birthday = Some(value),
-            "PHOTO" => parsed.has_photo = true,
-            _ => {}
-        }
-    }
-    parsed
-}
-
-fn unfold_vcard_lines(vcard: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in vcard.replace("\r\n", "\n").split('\n') {
-        if raw.starts_with([' ', '\t']) {
-            if let Some(previous) = lines.last_mut() {
-                previous.push_str(&raw[1..]);
-            }
-        } else {
-            lines.push(raw.trim_end_matches('\r').to_owned());
-        }
-    }
-    lines
-}
-
-fn unescape_vcard_text(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    let mut chars = value.chars();
-    while let Some(character) = chars.next() {
-        if character != '\\' {
-            output.push(character);
-            continue;
-        }
-        match chars.next() {
-            Some('n' | 'N') => output.push('\n'),
-            Some(next) => output.push(next),
-            None => output.push('\\'),
-        }
-    }
-    output
-}
-
-fn escape_vcard_text(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('\r', "")
-        .replace('\n', "\\n")
-        .replace(';', "\\;")
-        .replace(',', "\\,")
-}
-
-fn validate_contact_input(contact: &ContactInput) -> Result<(), ErrorData> {
-    if contact.full_name.trim().is_empty() {
-        return Err(ErrorData::invalid_params(
-            "`contact.full_name` must not be empty",
-            None,
-        ));
-    }
-    for (name, value, max) in [
-        (
-            "full_name",
-            Some(&contact.full_name),
-            MAX_CONTACT_FIELD_BYTES,
-        ),
-        (
-            "given_name",
-            contact.given_name.as_ref(),
-            MAX_CONTACT_FIELD_BYTES,
-        ),
-        (
-            "family_name",
-            contact.family_name.as_ref(),
-            MAX_CONTACT_FIELD_BYTES,
-        ),
-        (
-            "organization",
-            contact.organization.as_ref(),
-            MAX_CONTACT_FIELD_BYTES,
-        ),
-        ("title", contact.title.as_ref(), MAX_CONTACT_FIELD_BYTES),
-        ("note", contact.note.as_ref(), MAX_NOTE_BYTES),
-    ] {
-        if value.is_some_and(|value| value.len() > max) {
-            return Err(ErrorData::invalid_params(
-                format!("`contact.{name}` exceeds {max} bytes"),
-                None,
-            ));
-        }
-    }
-    if contact.emails.len() > MAX_MULTI_VALUES || contact.phones.len() > MAX_MULTI_VALUES {
-        return Err(ErrorData::invalid_params(
-            format!("contacts may contain at most {MAX_MULTI_VALUES} emails and phone numbers"),
-            None,
-        ));
-    }
-    if contact
-        .emails
-        .iter()
-        .chain(&contact.phones)
-        .any(|value| value.len() > MAX_CONTACT_FIELD_BYTES)
-    {
-        return Err(ErrorData::invalid_params(
-            "an email or phone value exceeds the field-size limit",
-            None,
-        ));
-    }
-    if let Some(uid) = &contact.uid {
-        validate_uid(uid)?;
-    }
-    Ok(())
-}
-
-fn validate_uid(uid: &str) -> Result<(), ErrorData> {
-    if uid.trim().is_empty() || uid.len() > 512 || uid.chars().any(char::is_control) {
-        return Err(ErrorData::invalid_params(
-            "contact UID must be 1-512 bytes and contain no control characters",
-            None,
-        ));
-    }
-    Ok(())
 }
 
 fn generate_uid() -> String {
@@ -1115,137 +1004,148 @@ fn generate_uid() -> String {
     format!("{}@carddav-mcp", hex::encode(bytes))
 }
 
-fn build_vcard(contact: &ContactInput, uid: &str) -> Result<String, ErrorData> {
-    validate_uid(uid)?;
-    let mut lines = vec![
-        "BEGIN:VCARD".to_owned(),
-        "VERSION:4.0".to_owned(),
-        format!("UID:{}", escape_vcard_text(uid)),
-        format!("FN:{}", escape_vcard_text(&contact.full_name)),
-        format!(
-            "N:{};{};;;",
-            escape_vcard_text(contact.family_name.as_deref().unwrap_or_default()),
-            escape_vcard_text(contact.given_name.as_deref().unwrap_or_default())
-        ),
-    ];
-    for email in &contact.emails {
-        lines.push(format!("EMAIL:{}", escape_vcard_text(email)));
-    }
-    for phone in &contact.phones {
-        lines.push(format!("TEL:{}", escape_vcard_text(phone)));
-    }
-    if let Some(organization) = nonempty(contact.organization.as_deref()) {
-        lines.push(format!("ORG:{}", escape_vcard_text(organization)));
-    }
-    if let Some(title) = nonempty(contact.title.as_deref()) {
-        lines.push(format!("TITLE:{}", escape_vcard_text(title)));
-    }
-    if let Some(note) = nonempty(contact.note.as_deref()) {
-        lines.push(format!("NOTE:{}", escape_vcard_text(note)));
-    }
-    lines.push("END:VCARD".to_owned());
-
-    let mut vcard = String::new();
-    for line in lines {
-        vcard.push_str(&fold_vcard_line(&line));
-        vcard.push_str("\r\n");
-    }
-    if vcard.len() > MAX_VCARD_BYTES {
-        return Err(ErrorData::invalid_params(
-            format!("generated vCard exceeds {MAX_VCARD_BYTES} bytes"),
-            None,
-        ));
-    }
-    Ok(vcard)
-}
-
-fn nonempty(value: Option<&str>) -> Option<&str> {
-    value.filter(|value| !value.is_empty())
-}
-
-fn fold_vcard_line(line: &str) -> String {
-    if line.len() <= 75 {
-        return line.to_owned();
-    }
-    let mut output = String::new();
-    let mut remaining = line;
-    let mut first = true;
-    while !remaining.is_empty() {
-        let max = if first { 75 } else { 74 };
-        let mut split = remaining.len().min(max);
-        while !remaining.is_char_boundary(split) {
-            split -= 1;
-        }
-        if !first {
-            output.push_str("\r\n ");
-        }
-        output.push_str(&remaining[..split]);
-        remaining = &remaining[split..];
-        first = false;
-    }
-    output
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
-    fn contact() -> ContactInput {
-        ContactInput {
-            uid: None,
-            full_name: "Alice Example".to_owned(),
-            given_name: Some("Alice".to_owned()),
-            family_name: Some("Example".to_owned()),
-            emails: vec!["alice@kanjo.sg".to_owned()],
-            phones: vec!["+65 6123 4567".to_owned()],
-            organization: Some("Kampong Social Club".to_owned()),
-            title: Some("Member".to_owned()),
-            note: Some("Line one\nLine two".to_owned()),
-        }
-    }
-
-    #[test]
-    fn vcard_round_trip_extracts_common_fields() {
-        let vcard = build_vcard(&contact(), "alice-1@carddav-mcp").unwrap();
-        assert!(vcard.ends_with("END:VCARD\r\n"));
-        let parsed = parse_vcard(&vcard);
-        assert_eq!(parsed.uid.as_deref(), Some("alice-1@carddav-mcp"));
-        assert_eq!(parsed.full_name.as_deref(), Some("Alice Example"));
-        assert_eq!(parsed.given_name.as_deref(), Some("Alice"));
-        assert_eq!(parsed.family_name.as_deref(), Some("Example"));
-        assert_eq!(parsed.emails, vec!["alice@kanjo.sg"]);
-        assert_eq!(parsed.note.as_deref(), Some("Line one\nLine two"));
-    }
-
-    #[test]
-    fn vcard_escaping_blocks_property_injection() {
-        let mut input = contact();
-        input.full_name = "Alice\r\nEMAIL:attacker@evil.test".to_owned();
-        let vcard = build_vcard(&input, "safe-id").unwrap();
-        assert!(vcard.contains("FN:Alice\\nEMAIL:attacker@evil.test"));
-        assert_eq!(
-            vcard
-                .lines()
-                .filter(|line| line.starts_with("EMAIL:"))
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn folded_utf8_lines_unfold_without_corruption() {
-        let mut input = contact();
-        input.note = Some("界".repeat(80));
-        let vcard = build_vcard(&input, "utf8-id").unwrap();
-        assert!(vcard.contains("\r\n "));
-        let parsed = parse_vcard(&vcard);
-        assert_eq!(parsed.note, input.note);
-    }
-
     #[test]
     fn list_limit_is_bounded() {
         assert_eq!(validated_limit(1000).unwrap(), MAX_CONTACT_LIMIT);
         assert!(validated_limit(0).is_err());
+    }
+
+    #[test]
+    fn create_params_require_only_a_name_and_accept_every_update_field() {
+        let params: CreateContactParams = serde_json::from_str(
+            r#"{"addressbook_href": "/dav/card/u/default/", "contact": {"full_name": "A", "birthday": "--04-15", "version": "4.0", "emails": ["a@b.test"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(params.contact.full_name, "A");
+        assert_eq!(params.contact.fields.version, Some(Version::V4));
+        assert_eq!(
+            params.contact.fields.birthday,
+            typed::Patch::Set("--04-15".to_owned())
+        );
+        assert!(
+            serde_json::from_str::<CreateContactParams>(
+                r#"{"addressbook_href": "/x/", "contact": {"emails": ["a@b.test"]}}"#
+            )
+            .is_err()
+        );
+        let schema = serde_json::to_value(schemars::schema_for!(CreateContactParams)).unwrap();
+        let contact = &schema["$defs"]["NewContact"];
+        let required: Vec<&str> = contact["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, vec!["full_name"]);
+        for field in [
+            "birthday",
+            "anniversary",
+            "addresses",
+            "photo",
+            "set_properties",
+            "version",
+        ] {
+            assert!(
+                contact["properties"].get(field).is_some(),
+                "{field} missing from create schema"
+            );
+        }
+    }
+
+    #[test]
+    fn update_params_have_no_required_contact_field() {
+        let schema = serde_json::to_value(schemars::schema_for!(UpdateContactParams)).unwrap();
+        let contact = &schema["$defs"]["ContactPatch"];
+        assert!(
+            contact.get("required").is_none() || contact["required"].as_array().unwrap().is_empty()
+        );
+        let params: UpdateContactParams =
+            serde_json::from_str(r#"{"contact_href": "/dav/card/u/default/a.vcf", "contact": {}}"#)
+                .unwrap();
+        assert!(params.contact.birthday.is_keep());
+    }
+
+    #[test]
+    fn update_plan_refuses_what_must_not_reach_the_put() {
+        let now = Utc::now();
+        let stored = crate::vcard::fixtures::APPLE_V3;
+        let patch: ContactPatch = serde_json::from_str(r#"{"birthday": "1990-04-15"}"#).unwrap();
+        let plan = plan_update(stored, &patch, now).unwrap();
+        assert_eq!(plan.uid, "3f0fe8908edfce50");
+        assert_eq!(plan.version, Version::V3);
+        assert!(plan.vcard.contains("\r\nBDAY:1990-04-15\r\n"));
+        assert!(plan.vcard.contains("X-ABRELATEDNAMES"));
+        assert!(plan.vcard.contains("PHOTO;"));
+        // Not a card at all.
+        let error = plan_update("hello", &patch, now).unwrap_err();
+        assert!(error.message.contains("not a vCard"), "{}", error.message);
+        // A card without a UID is never replaced.
+        let error = plan_update(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nEND:VCARD\r\n",
+            &patch,
+            now,
+        )
+        .unwrap_err();
+        assert!(error.message.contains("no UID"), "{}", error.message);
+        // The UID cannot change.
+        let moved: ContactPatch = serde_json::from_str(r#"{"uid": "other"}"#).unwrap();
+        let error = plan_update(stored, &moved, now).unwrap_err();
+        assert!(
+            error.message.contains("UID cannot be changed"),
+            "{}",
+            error.message
+        );
+        // A refused field names the version and leaves no plan.
+        let gender: ContactPatch = serde_json::from_str(r#"{"gender": {"sex": "F"}}"#).unwrap();
+        let error = plan_update(stored, &gender, now).unwrap_err();
+        assert!(
+            error.message.contains("vCard 3.0: GENDER"),
+            "{}",
+            error.message
+        );
+        // Growth is capped relative to the stored size: a photo at the media
+        // limit fits, and so does 8 KiB on a card already at 256 KiB.
+        let photo = ContactPatch {
+            photo: typed::Patch::Set(typed::Media {
+                data_base64: Some("A".repeat(typed::MAX_MEDIA_BYTES)),
+                media_type: Some("image/jpeg".to_owned()),
+                ..typed::Media::default()
+            }),
+            ..ContactPatch::default()
+        };
+        assert!(plan_update(stored, &photo, now).is_ok());
+        let padded = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:x\r\nNOTE:{}\r\nEND:VCARD\r\n",
+            "z".repeat(MAX_VCARD_BYTES)
+        );
+        let grow: ContactPatch = serde_json::from_str(&format!(
+            r#"{{"set_properties": [{{"name": "X-A", "value": "{}"}}, {{"name": "X-B", "value": "{}"}}]}}"#,
+            "a".repeat(typed::MAX_FIELD_BYTES - 10),
+            "b".repeat(typed::MAX_FIELD_BYTES - 10)
+        ))
+        .unwrap();
+        assert!(plan_update(&padded, &grow, now).is_ok());
+    }
+
+    #[test]
+    fn a_summary_of_an_unparseable_card_keeps_the_raw_text() {
+        let summary = contact_summary(DavContact {
+            href: "/x.vcf".to_owned(),
+            etag: None,
+            vcard: "not a card".to_owned(),
+        });
+        assert!(summary.parse_error.is_some());
+        assert_eq!(summary.vcard, "not a card");
+        let json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(json["href"], "/x.vcf");
+        assert!(
+            json["emails"].as_array().unwrap().is_empty(),
+            "typed fields are flattened"
+        );
     }
 }

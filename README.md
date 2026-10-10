@@ -21,6 +21,25 @@ The public MCP endpoint is `https://your-host.example/mcp`.
 Read and write tools carry MCP annotations so compatible clients can distinguish
 read-only, destructive, and idempotent operations.
 
+### Contact model
+
+Contacts are vCards, read and written losslessly. Every returned contact has
+typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
+`birthday`, `anniversary`, `organization`, `related`, `photo`, ...), a
+`properties` list holding the whole card with parameters, and the raw `vcard`.
+
+`create_contact` writes vCard 3.0 by default, which is what Apple and most
+CardDAV clients expect, or RFC 6350 vCard 4.0 with `version: "4.0"`.
+`update_contact` changes only the fields it is given: omitted fields keep
+their stored value, `null` removes one, and every property the call does not
+name (`PHOTO`, `ADR`, `X-ABRELATEDNAMES`, unknown extensions) is preserved as
+stored. Birthdays and anniversaries take `YYYY-MM-DD` or `--MM-DD` for an
+unknown year. Any other property can be written by name through
+`set_properties` and `remove_properties`. Converting a card between versions
+is explicit and refuses, rather than drops, properties the target cannot hold.
+[docs/vcard-inventory.md](docs/vcard-inventory.md) lists every property and
+parameter of both RFCs with its handling.
+
 ## Security model
 
 The MCP server, identity provider, Stalwart, and MCP client are all inside the

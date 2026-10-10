@@ -20,6 +20,7 @@ mod rate_limit;
 mod session;
 mod telemetry;
 mod token_introspect;
+mod vcard;
 
 use std::sync::Arc;
 
