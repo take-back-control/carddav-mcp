@@ -43,8 +43,13 @@ Create writes vCard 3.0 unless `version: "4.0"` is given. Update without a
 `version` writes the card in the version readers that do not ask see (the
 server default, 3.0 here), converting lossless 4.0 constructs (`PREF=1`,
 `ANNIVERSARY`) to their 3.0 forms; only when that version cannot hold the data
-(`GENDER`, `LANG`, a URI `RELATED`) is the card kept in 4.0, which the result's
-`version` and `warnings` say. `version` asks for one explicitly, and the card
+(a lossy property or parameter: `GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE`
+on a `URL`) is the card kept in 4.0, which the result's `version` and
+`warnings` say. Note that vCard 3.0 has no year-less date: the server renders
+one as `--MM-DD`, and this service rewrites that to Apple's
+`1604-MM-DD` with `X-APPLE-OMIT-YEAR` on the next write, which `birthday`
+reads back identically but a non-Apple 3.0 client would display as the year
+1604. `version` asks for one explicitly, and the card
 is converted. Typed input is rendered as RFC 6350 properties and
 then converted with the same rules as a whole-card conversion, so a 3.0 card
 asked for a 4.0-only field (`gender`, `languages`) is refused by name rather

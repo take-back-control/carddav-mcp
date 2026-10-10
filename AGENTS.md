@@ -383,6 +383,7 @@ cargo test --all-features --locked
   defect can hide rather than a disclaimer.
 - Without `version`, the connector writes the version readers that do not ask
   see; it switches to 4.0 only when `normalize` refuses the 3.0 rendering
-  (lossy 4.0 properties), never on parameter or date-form evidence alone,
-  because the server's own 3.0 rendering of 3.0 data can look like 4.0 data
-  through such evidence.
+  (a lossy 4.0 construct: `GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE` on
+  a `URL`), never because a construct merely *looks* like 4.0 (`PREF=1`, a
+  year-less date), because the server's own 3.0 rendering of 3.0 data looks
+  like that too.

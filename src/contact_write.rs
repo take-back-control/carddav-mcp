@@ -243,9 +243,9 @@ pub fn plan_update(
 /// unless that version cannot hold the data. The default rendering is asked
 /// for first; when `normalize` can bring it into its own version (nothing
 /// foreign, or only lossless constructs such as `PREF=1`) it is used as is.
-/// Only when the data has constructs the default version refuses (`GENDER`,
-/// `LANG`, a URI `RELATED`) is the other rendering fetched and used, if it is
-/// clean. A card foreign in both renderings is worked in the default one,
+/// Only when the data has constructs the default version refuses, a lossy
+/// property or parameter (`GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE` on
+/// a `URL`), is the other rendering fetched and used, if it is clean. A card foreign in both renderings is worked in the default one,
 /// where `normalize` refuses by name.
 async fn read_in_its_own_version(
     client: &CardDavClient,
@@ -498,13 +498,24 @@ mod tests {
     /// test: a PUT card is parsed and kept as properties with its VERSION
     /// line discarded; every GET and REPORT renders those properties in the
     /// version the request asks for (`Accept: text/vcard; version=X`, or the
-    /// `address-data` version attribute), else the book default. Syntax
-    /// adaptations calcard makes while rendering (`data:` URIs, caret
-    /// escapes, `CHARSET`) are not emulated; the constructs this module cares
-    /// about (`PREF`, `GENDER`, `ANNIVERSARY`, `TYPE=PREF`, `MEDIATYPE`) pass
-    /// through unchanged on the real server too (see the module doc). With
-    /// `honors_requested_version` off it renders the default regardless,
-    /// which is a server that normalizes to one version.
+    /// `address-data` version attribute), else the book default. Of the
+    /// syntax adaptations calcard makes while rendering, two are emulated
+    /// because rules here depend on them: dates take the version's form
+    /// (basic in 4.0, extended in 3.0, `--` kept for a year-less date) and
+    /// the comma of a `data:` URI is escaped as `base64\,` in 4.0. Not
+    /// emulated, each a place a defect could hide: `CHARSET=UTF-8` added on
+    /// non-ASCII text in 3.0 (a 3.0-defined parameter, so never foreign);
+    /// RFC 6868 caret escapes in 4.0 (parameter values only); and calcard
+    /// consuming `ENCODING=b` so that its 4.0 rendering of a 3.0 photo is a
+    /// `data:` URI with no `ENCODING` parameter, where this fake keeps the
+    /// parameter (its 4.0 rendering of such a card is "not clean" where the
+    /// live one is clean: pessimistic, never unsafe). The constructs this
+    /// module cares about (`PREF`, `GENDER`, `ANNIVERSARY`, `TYPE=PREF`,
+    /// `MEDIATYPE`) pass through unchanged on the real server too (see the
+    /// module doc). With `honors_requested_version` off it renders the
+    /// default regardless, which is a server that normalizes to one version;
+    /// `normalizes_pref` keeps the label and normalizes the data; and
+    /// `drops` names properties the server silently does not keep.
     mod fake_stalwart {
         use super::*;
         use std::collections::BTreeMap;
@@ -533,6 +544,8 @@ mod tests {
             /// stores `PREF=n` as `TYPE=PREF`: the data is normalized, the
             /// label is not.
             pub normalizes_pref: bool,
+            /// Property names the server does not keep on PUT.
+            pub drops: Vec<&'static str>,
             next_etag: u64,
         }
 
@@ -591,6 +604,7 @@ mod tests {
             }
 
             fn store(&mut self, path: &str, mut properties: Vec<crate::vcard::Property>) -> String {
+                properties.retain(|property| !self.drops.iter().any(|name| property.is(name)));
                 if self.normalizes_pref {
                     for property in &mut properties {
                         if property.param("PREF").is_some() {
@@ -649,6 +663,7 @@ mod tests {
                     default_version,
                     honors_requested_version,
                     normalizes_pref,
+                    drops: Vec::new(),
                     next_etag: 100,
                 }));
                 for verb in ["PUT", "GET", "DELETE", "REPORT"] {
@@ -1375,6 +1390,30 @@ mod tests {
         .unwrap();
         assert_eq!(written.version, Version::V3);
         assert_eq!(written.warnings, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_property_the_server_drops_is_named_in_the_result() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| state.drops = vec!["NOTE"]);
+        let client = fake.client();
+        let written = create(
+            &client,
+            TOKEN,
+            BOOK,
+            &patch(r#"{"full_name": "Fixture Dropped", "note": "gone"}"#),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written.version, Version::V3);
+        assert!(written.contact.note.is_none());
+        assert_eq!(written.warnings.len(), 1, "{:?}", written.warnings);
+        assert!(
+            written.warnings[0].contains("missing NOTE"),
+            "{}",
+            written.warnings[0]
+        );
     }
 
     #[test]
