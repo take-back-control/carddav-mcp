@@ -30,6 +30,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::significant_drop_tightening,
+    clippy::struct_excessive_bools,
     clippy::too_many_lines
 )]
 
@@ -77,6 +78,10 @@ pub struct State {
     /// Spell every href the server emits with `%40` for `@`, and accept
     /// either spelling on input, as Stalwart does for the account segment.
     pub canonical_encoding: bool,
+    /// With `canonical_encoding`: the multiget response spells hrefs decoded
+    /// (`@`) while the listing spelled them encoded, a server inconsistent
+    /// between its two responses.
+    pub multiget_decoded_hrefs: bool,
     next_etag: u64,
 }
 
@@ -219,6 +224,7 @@ impl FakeStalwart {
             vanish_after_propfind: None,
             forbidden_prefix: None,
             canonical_encoding: false,
+            multiget_decoded_hrefs: false,
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -386,7 +392,13 @@ impl Respond for Responder {
                             let _ = write!(
                                 xml,
                                 "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag><card:address-data>{}</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-                                crate::carddav_client::escape_xml(&state.emit(&href)),
+                                crate::carddav_client::escape_xml(
+                                    &if state.multiget_decoded_hrefs {
+                                        href.clone()
+                                    } else {
+                                        state.emit(&href)
+                                    }
+                                ),
                                 crate::carddav_client::escape_xml(&state.cards[&href].etag),
                                 crate::carddav_client::escape_xml(&rendered)
                                     .replace("\r\n", "&#13;&#10;")

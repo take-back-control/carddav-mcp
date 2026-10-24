@@ -601,6 +601,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bodies_are_matched_to_the_page_by_decoded_path_not_by_spelling() {
+        // The listing says `%40`, the multiget answers `@`: still the same
+        // three cards, none missing.
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.canonical_encoding = true;
+            state.multiget_decoded_hrefs = true;
+        });
+        let book = "/dav/card/u@x.test/default/";
+        seed(&fake, book, 0..3);
+        let client = fake.client();
+        let out = list_page(&client, TOKEN, book, None, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(out.contacts.len(), 3, "{out:?}");
+        assert_eq!(out.missing, 0);
+    }
+
+    #[tokio::test]
     async fn a_listing_whose_members_all_lie_outside_the_book_is_refused_not_empty() {
         let fake = FakeStalwart::start(Version::V3, true).await;
         seed(&fake, OTHER_BOOK, 0..1);
