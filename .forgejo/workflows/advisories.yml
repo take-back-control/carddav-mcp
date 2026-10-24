@@ -1,0 +1,81 @@
+name: Advisories
+
+# RustSec advisories arrive between releases: the lockfile that passed CI on
+# 2026-10-10 had eleven findings by 2026-10-24, and nothing ran in between
+# because `CI` only runs on pushes and pull requests. This runs the two
+# advisory gates against `main` every week and on demand, and files (or
+# appends to) an issue when they fail, so a new advisory surfaces without
+# waiting for the next PR.
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ISSUE_TITLE: "Scheduled advisory check failed on main"
+
+jobs:
+  advisories:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with: { persist-credentials: false }
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: stable
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: advisories-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: advisories-${{ runner.os }}-
+      - name: audit
+        id: audit
+        run: |
+          set -o pipefail
+          [ -x ~/.cargo/bin/cargo-audit ] || cargo install --locked cargo-audit
+          cargo audit 2>&1 | tee /tmp/audit.txt
+      - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1
+        id: deny
+        with: { command: check advisories }
+      - name: File or extend the issue when a gate failed
+        if: failure()
+        env:
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          BODY_FILE=/tmp/body.md
+          {
+            echo "The weekly advisory check failed on \`main\` at \`${GITHUB_SHA}\`: ${RUN_URL}"
+            echo
+            echo '```'
+            tail -c 6000 /tmp/audit.txt 2>/dev/null || echo "(cargo audit produced no output; see the run)"
+            echo '```'
+            echo
+            echo "Fix: \`cargo update\` (the resolver respects \`rust-version\`), rerun \`cargo audit\` and \`cargo deny check\`, release."
+          } > "$BODY_FILE"
+          PAYLOAD_BODY=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' "$BODY_FILE")
+          EXISTING=$(curl -sS -H "Authorization: token ${TOKEN}" \
+            "${API}/issues?state=open&type=issues&limit=50" \
+            | python3 -c 'import json,sys,os; t=os.environ["ISSUE_TITLE"]; m=[i["number"] for i in json.load(sys.stdin) if i["title"]==t]; print(m[0] if m else "")')
+          if [ -n "$EXISTING" ]; then
+            curl -sS -o /dev/null -w "comment on #${EXISTING}: %{http_code}\n" \
+              -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
+              -X POST "${API}/issues/${EXISTING}/comments" \
+              -d "{\"body\": ${PAYLOAD_BODY}}"
+          else
+            curl -sS -o /dev/null -w "new issue: %{http_code}\n" \
+              -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
+              -X POST "${API}/issues" \
+              -d "{\"title\": \"${ISSUE_TITLE}\", \"body\": ${PAYLOAD_BODY}}"
+          fi

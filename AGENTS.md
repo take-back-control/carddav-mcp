@@ -387,3 +387,21 @@ cargo test --all-features --locked
   a `URL`), never because a construct merely *looks* like 4.0 (`PREF=1`, a
   year-less date), because the server's own 3.0 rendering of 3.0 data looks
   like that too.
+- **A green `cargo audit` is a statement about one day.** The 0.2.1 lockfile
+  passed audit and deny on 2026-10-10 and reported eleven RustSec advisories
+  on 2026-10-24 (rustls, rustls-webpki, webpki-roots, quinn-proto, plus a
+  Tokio unsoundness warning), all published in between, with the live image
+  carrying them the whole time because `CI` only runs on pushes and pull
+  requests. `.forgejo/workflows/advisories.yml` runs both gates weekly on
+  `main` and files an issue on failure; a red run there is the signal, not
+  the next PR's CI. The fix is `cargo update`: the resolver is MSRV-aware
+  ("Locking N packages to latest Rust 1.93 compatible versions"), so it
+  never pulls a crate the pinned `rust-version` cannot build.
+- **Check the Debian tracker before extending a `.trivyignore` date.** The
+  entry for CVE-2026-14456 said "reassess by 2026-09-30"; on 2026-10-24
+  https://security-tracker.debian.org/tracker/CVE-2026-14456 listed bookworm
+  as *not affected*, so Trivy (which follows the tracker) was never going to
+  report it and the entry only documented a fear. CVE-2026-84782 is the
+  opposite: bookworm vulnerable, fixed only in trixie, so its entry stays
+  with the unreachability argument and a date. An ignore entry is a claim
+  about a package status; the tracker is where that status lives.

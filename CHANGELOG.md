@@ -2,6 +2,33 @@
 
 This project follows semantic versioning.
 
+## [0.2.2] - 2026-10-24
+
+### Security
+
+- Dependency update clearing the eleven RustSec advisories `cargo audit`
+  reported against the 0.2.1 lockfile and the Tokio unsoundness warning:
+  rustls 0.23.45 → 0.23.46 (RUSTSEC-2026-0346, -0347, -0348, -0349),
+  rustls-webpki 0.103.14 → 0.103.16 (RUSTSEC-2026-0382, distrusted
+  intermediates accepted), webpki-roots 1.0.9 → 1.0.11 (RUSTSEC-2026-0381),
+  quinn-proto 0.11.16 → 0.11.19 (RUSTSEC-2026-0338 to -0342), tokio 1.53.1 →
+  1.54.1 (RUSTSEC-2026-0386). Every update is semver-compatible and within
+  the pinned `rust-version` 1.93; `cargo audit` and `cargo deny check` are
+  clean again.
+- Runtime base image refreshed to the current `distroless/cc-debian12:nonroot`
+  digest. `.trivyignore` reassessed against the Debian tracker:
+  CVE-2026-14456 removed (bookworm is not affected), CVE-2026-84782 kept with
+  the unreachability argument and a new review date.
+
+### Added
+
+- A weekly `Advisories` workflow runs `cargo audit` and `cargo deny check
+  advisories` against `main` (and on demand) and files, or appends to, an
+  issue titled "Scheduled advisory check failed on main" when either fails.
+  Before this, an advisory published after a release waited for the next pull
+  request to be noticed: the 0.2.1 lockfile passed CI on 2026-10-10 and had
+  eleven findings by 2026-10-24 with nothing having run in between.
+
 ## [0.2.1] - 2026-10-10
 
 ### Fixed
