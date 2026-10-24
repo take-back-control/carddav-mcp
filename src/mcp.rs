@@ -22,13 +22,14 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
 use crate::carddav_client::{CardDavClient, DavContact};
+use crate::contact_page;
 use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
 use crate::vcard::typed::{self, ContactPatch, ContactView};
 use crate::vcard::{VCard, Version};
 
-const MAX_CONTACT_LIMIT: usize = 100;
+const MAX_CONTACT_LIMIT: usize = contact_page::MAX_PAGE;
 /// Widest birthday window. A year covers every card exactly once, so anything
 /// larger would repeat rather than reveal.
 const MAX_BIRTHDAY_DAYS: u32 = 366;
@@ -212,6 +213,21 @@ pub struct ListContactsParams {
     /// written as 4.0 reads as 3.0 unless this says `"4.0"`.
     #[serde(default)]
     pub version: Option<Version>,
+    /// `next_cursor` from the previous page. Omit for the first page. Pages
+    /// are in href order; the cursor is bound to this address book.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetContactParams {
+    /// Contact href returned by `list_contacts` or `search_contacts`, on
+    /// this server's DAV origin.
+    pub contact_href: String,
+    /// vCard version to return the card in. Omit for the server's default
+    /// rendering (3.0 here); see `list_contacts`.
+    #[serde(default)]
+    pub version: Option<Version>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -304,6 +320,35 @@ pub struct UpcomingBirthdaysResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactsResult {
     pub contacts: Vec<ContactSummary>,
+}
+
+/// One page of an address book, in href order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ContactPageResult {
+    pub contacts: Vec<ContactSummary>,
+    /// Pass back as `cursor` for the next page. Absent when this page ends
+    /// the enumeration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    /// True when no page follows.
+    pub complete: bool,
+    /// Cards in the address book when this page was listed.
+    pub total: usize,
+    /// The address book's `getctag` when this page was listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctag: Option<String>,
+    /// True when the book changed since the enumeration began (the cursor
+    /// carries the first page's `ctag`, so once true it stays true): cards
+    /// may have been added or removed. A card added behind the cursor is not
+    /// returned by this enumeration; start again from the first page for a
+    /// complete picture of the changed book. On Stalwart the `ctag` moves
+    /// for any address book of the account, so the flag can also report an
+    /// edit in a sibling book.
+    pub changed_since_cursor: bool,
+    /// Members of this page the server listed but returned no body for:
+    /// deleted between the listing and the fetch, or named differently by
+    /// the server in its two responses. Usually 0.
+    pub missing: usize,
 }
 
 /// A contact to create: a display name plus any of the update fields. Every
@@ -474,7 +519,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts in one address book. Use list_address_books first to obtain its href.",
+        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
         annotations(title = "List contacts", read_only_hint = true, idempotent_hint = true)
     )]
     async fn list_contacts(
@@ -493,17 +538,18 @@ impl CardDavMcpService {
             self.rate_limit_check(&ctx, Category::Read)?;
             let limit = validated_limit(params.limit)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let contacts = self
-                .carddav
-                .list_contacts(&token.0, &params.addressbook_href, params.version)
-                .await
-                .map_err(map_carddav_err)?
-                .into_iter()
-                .take(limit)
-                .map(contact_summary)
-                .collect::<Vec<_>>();
-            count = Some(contacts.len());
-            structured_result(&ContactsResult { contacts })
+            let page = contact_page::list_page(
+                &self.carddav,
+                &token.0,
+                &params.addressbook_href,
+                params.cursor.as_deref(),
+                limit,
+                params.version,
+            )
+            .await?;
+            let result = page_result(page);
+            count = Some(result.contacts.len());
+            structured_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -816,6 +862,48 @@ impl CardDavMcpService {
     }
 
     #[tool(
+        description = "Fetch one contact by href, in the server's default vCard rendering (3.0 here) or in `version`. Returns the typed fields, every property and the raw vCard with its ETag, which `update_contact` and `delete_contact` accept. The href must be one this server's address books returned.",
+        annotations(title = "Get contact", read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn get_contact(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<GetContactParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let user = identity_from_ctx(&ctx)
+            .and_then(|identity| identity.email)
+            .unwrap_or_default();
+        let resource = params.contact_href.clone();
+        let span = make_tool_span("get_contact", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let contact = contact_page::fetch(
+                &self.carddav,
+                &token.0,
+                &params.contact_href,
+                params.version,
+            )
+            .await?;
+            structured_result(&contact_summary(contact))
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "get_contact",
+            &user,
+            Some(&resource),
+            started,
+            None,
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
         description = "Permanently delete one CardDAV contact by href, optionally requiring its current ETag.",
         annotations(
             title = "Delete contact",
@@ -910,6 +998,20 @@ fn write_result(written: contact_write::Written) -> ContactWriteResult {
     }
 }
 
+/// The tool's view of a page. `complete` is the signal callers stop on, so
+/// it is derived here, once, from the presence of a next cursor.
+fn page_result(page: contact_page::PageOutput) -> ContactPageResult {
+    ContactPageResult {
+        contacts: page.contacts.into_iter().map(contact_summary).collect(),
+        complete: page.next_cursor.is_none(),
+        next_cursor: page.next_cursor,
+        total: page.total,
+        ctag: page.ctag,
+        changed_since_cursor: page.changed_since_cursor,
+        missing: page.missing,
+    }
+}
+
 fn contact_summary(contact: DavContact) -> ContactSummary {
     match VCard::parse(&contact.vcard) {
         Ok(card) => ContactSummary {
@@ -993,6 +1095,29 @@ mod tests {
             serde_json::from_str(r#"{"contact_href": "/dav/card/u/default/a.vcf", "contact": {}}"#)
                 .unwrap();
         assert!(params.contact.birthday.is_keep());
+    }
+
+    #[test]
+    fn a_page_is_complete_exactly_when_no_cursor_follows() {
+        let page = |next_cursor: Option<&str>| contact_page::PageOutput {
+            contacts: Vec::new(),
+            next_cursor: next_cursor.map(ToOwned::to_owned),
+            total: 3,
+            ctag: Some("\"1\"".to_owned()),
+            changed_since_cursor: false,
+            missing: 1,
+        };
+        let more = page_result(page(Some("c1.00")));
+        assert!(!more.complete);
+        assert_eq!(more.next_cursor.as_deref(), Some("c1.00"));
+        let done = page_result(page(None));
+        assert!(done.complete);
+        assert!(done.next_cursor.is_none());
+        assert_eq!(done.total, 3);
+        assert_eq!(done.missing, 1);
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["complete"], true);
+        assert!(json.get("next_cursor").is_none(), "absent, not null");
     }
 
     #[test]

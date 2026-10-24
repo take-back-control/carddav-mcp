@@ -1,6 +1,6 @@
 [package]
 name = "carddav-mcp"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Remote MCP server exposing Stalwart CardDAV address books over streamable HTTP"
@@ -62,6 +62,9 @@ futures = { version = "0.3", default-features = false }
 hex = "0.4"
 # URL parsing for the OAuth proxy + DAV href same-origin confinement.
 url = "2.5"
+# Compare DAV paths by their decoded form: Stalwart re-encodes the account
+# segment (`%40`) on output whatever spelling a request used.
+percent-encoding = "2.3"
 # Pull-based XML reader for WebDAV `multistatus` bodies. Namespace-agnostic
 # `local_name()` matching keeps us robust against Stalwart's prefix choices.
 # No DTD/entity expansion is enabled, so there is no XXE surface.

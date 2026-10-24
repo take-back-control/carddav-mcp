@@ -11,7 +11,8 @@ The public MCP endpoint is `https://your-host.example/mcp`.
 
 - `whoami`
 - `list_address_books`
-- `list_contacts`
+- `list_contacts` (one page at a time, `cursor` for the next)
+- `get_contact`
 - `search_contacts`
 - `upcoming_birthdays`
 - `create_contact`
@@ -37,6 +38,12 @@ stored. Birthdays and anniversaries take `YYYY-MM-DD` or `--MM-DD` for an
 unknown year. Any other property can be written by name through
 `set_properties` and `remove_properties`. Converting a card between versions
 is explicit and refuses, rather than drops, properties the target cannot hold.
+
+`list_contacts` returns up to 100 cards per call in href order with a
+`next_cursor` for the following page, `complete` when none follows and
+`missing` for members listed but not returned; the cursor is bound to the
+address book and reports when the book changed under it. `get_contact` fetches one card by href with its `ETag`, in the server's
+default vCard rendering or the `version` asked for.
 
 Stalwart stores a card's properties, not its bytes, and renders the vCard
 version each reader asks for, 3.0 for readers that do not ask. A write is
