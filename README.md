@@ -176,6 +176,11 @@ cargo deny check advisories bans licenses sources
 gitleaks detect --source . --no-banner
 ```
 
+`cargo audit` and `cargo deny check advisories` also run against `main` every
+week (`.forgejo/workflows/advisories.yml`) and file an issue titled
+"Scheduled advisory check failed on main" when they fail, so an advisory
+published after a release does not wait for the next pull request.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a change and
 [CHANGELOG.md](CHANGELOG.md) for release notes.
 

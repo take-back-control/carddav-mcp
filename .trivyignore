@@ -1,12 +1,20 @@
-# The distroless runtime carries libssl3, but carddav-mcp uses rustls and the
-# Docker build fails if its ELF binary links libssl or libcrypto. CVE-2026-14456
-# is confined to the OpenSSL QUIC server path, which this process cannot reach.
-# No fixed Debian package exists as of 2026-08-19. Reassess by 2026-09-30.
-CVE-2026-14456
+# The distroless runtime carries libssl3 although carddav-mcp uses rustls and
+# the Docker build fails if its ELF binary links libssl or libcrypto. An
+# OpenSSL CVE is therefore unreachable from this process, and an entry here
+# is kept only while Debian bookworm lists the package as vulnerable with no
+# fixed version. Check https://security-tracker.debian.org/tracker/<CVE>
+# before extending a date: an entry for a CVE Debian marks "not affected" for
+# bookworm hides nothing (Trivy follows the tracker) and only misleads the
+# next reader. CVE-2026-14456 was such an entry and was removed 2026-10-24.
 
-# CVE-2026-84782 (libssl3 3.0.20-1~deb12u2) is an information disclosure via
-# DTLS handshake retransmission. Same argument as above: the binary links
-# neither libssl nor libcrypto (the build fails if it does) and never speaks
-# DTLS, so the vulnerable code is unreachable. Debian lists no fixed package as
-# of 2026-10-07. Reassess by 2026-11-07.
-CVE-2026-84782
+# CVE-2026-84782 is an information disclosure via DTLS handshake
+# retransmission in libssl3. The pinned distroless digest carries libssl3
+# 3.0.20-1~deb12u2 (read from /var/lib/dpkg/status.d on 2026-10-24); Debian
+# lists that and bookworm-security's 3.0.22-1~deb12u1 as vulnerable, fixed
+# only in trixie 3.5.7-1~deb13u3 (DSA-6531-1). The binary links neither
+# libssl nor libcrypto and never speaks DTLS, so the vulnerable code is
+# unreachable. The `exp:` date is enforced by Trivy: after it the finding
+# returns and the docker job goes red, so the reassessment cannot slip the
+# way the 2026-09-30 one did. Reassess before 2026-12-01, or when the runtime
+# image moves to debian13.
+CVE-2026-84782 exp:2026-12-01
