@@ -4,7 +4,7 @@
 //! request. No app password, shared credential, or server-side contact store
 //! exists in this service.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,8 @@ use reqwest::header::{
     ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, LOCATION,
 };
 use reqwest::{Method, StatusCode, Url};
+use rmcp::schemars;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -44,6 +46,8 @@ const LIST_ADDRESSBOOKS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <d:resourcetype/>
     <d:displayname/>
     <cs:getctag/>
+    <d:owner/>
+    <d:current-user-privilege-set/>
   </d:prop>
 </d:propfind>"#;
 
@@ -60,6 +64,33 @@ fn address_data_element(version: Option<Version>) -> String {
 const LIST_REFS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
   <d:prop><d:resourcetype/><d:getetag/><cs:getctag/></d:prop>
+</d:propfind>"#;
+
+/// RFC 6578 §3.2 `sync-collection`: the members changed since `since`, or
+/// every member when there is no token yet (the initial sync, which the RFC
+/// spells as an empty `sync-token`). Only `getetag` is asked for: bodies are
+/// fetched afterwards with `addressbook-multiget`, a page at a time, so the
+/// report stays small whatever the book's size. No `limit` is sent: Stalwart
+/// pages a limited report by position in a set that moves under concurrent
+/// edits and stamps a limited pass with the state of its last page, which
+/// loses changes; `contact_sync` pages client-side instead.
+fn sync_collection_body(since: Option<&str>) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:sync-collection xmlns:d="DAV:">
+  <d:sync-token>{}</d:sync-token>
+  <d:sync-level>1</d:sync-level>
+  <d:prop><d:resourcetype/><d:getetag/></d:prop>
+</d:sync-collection>"#,
+        escape_xml(since.unwrap_or_default())
+    )
+}
+
+/// What one href is: an address book, another collection, a card, or nothing
+/// the caller may see.
+const RESOURCETYPE_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop><d:resourcetype/></d:prop>
 </d:propfind>"#;
 
 /// RFC 6352 §8.7 `addressbook-multiget`: the named members, each rendered in
@@ -95,7 +126,9 @@ fn list_contacts_body(version: Option<Version>) -> String {
 pub enum CardDavError {
     #[error("not authenticated to Stalwart CardDAV (token expired or bearer rejected)")]
     Unauthorized,
-    #[error("Stalwart refused access to this CardDAV resource (403)")]
+    #[error(
+        "Stalwart refused access to this CardDAV resource (403): the address book is not shared with you, or your share does not permit this operation (see `rights` in list_address_books)"
+    )]
     Forbidden,
     #[error("CardDAV resource was not found")]
     NotFound,
@@ -118,7 +151,58 @@ pub enum CardDavError {
 #[derive(Clone, Debug)]
 pub struct DavDiscovery {
     pub principal_href: String,
+    /// The first `addressbook-home-set` href: the caller's own home.
     pub addressbook_home_href: String,
+    /// Every `addressbook-home-set` href. Stalwart advertises one per account
+    /// the caller can reach when its assisted discovery is off; with it on
+    /// (the default) there is one, and shared books are listed inside it.
+    pub addressbook_home_hrefs: Vec<String>,
+}
+
+/// What the server lets the caller do with an address book, read from the
+/// book's `current-user-privilege-set` (RFC 3744 §5.4) as Stalwart renders
+/// it: a member of the owning account holds `all`; anyone else holds what
+/// the book's ACL grants them, spelled `read`, `write-content` (modify
+/// cards), `write` (remove cards and the book itself), `write-properties`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Rights {
+    /// A member of the account that owns the book: every privilege.
+    Owner,
+    /// `read` and `write-content`: `create_contact` and `update_contact` are
+    /// permitted. `delete_contact` additionally needs `write`, which is
+    /// visible in `privileges`.
+    ReadWrite,
+    /// `read` only: list, search, get and sync; every write is refused by the
+    /// server with 403 and nothing changes.
+    Read,
+    /// Some other combination, listed in `privileges`.
+    Custom,
+    /// The server listed the book without granting `read`.
+    None,
+}
+
+impl Rights {
+    /// Classify a `current-user-privilege-set` by the local names of its
+    /// privileges.
+    pub fn classify(privileges: &[String]) -> Self {
+        let has = |name: &str| privileges.iter().any(|privilege| privilege == name);
+        if has("all") {
+            Self::Owner
+        } else if !has("read") {
+            if privileges.is_empty() {
+                Self::None
+            } else {
+                Self::Custom
+            }
+        } else if has("write-content") {
+            Self::ReadWrite
+        } else if has("write") || has("write-properties") || has("write-acl") || has("bind") {
+            Self::Custom
+        } else {
+            Self::Read
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +210,26 @@ pub struct DavAddressBook {
     pub href: String,
     pub display_name: String,
     pub ctag: Option<String>,
+    /// Principal href of the account that owns the book, from `DAV:owner`.
+    pub owner: Option<String>,
+    /// The book belongs to another account and is shared with the caller.
+    pub shared: bool,
+    pub rights: Rights,
+    /// Local names of the privileges the server reports for the caller.
+    pub privileges: Vec<String>,
+}
+
+/// What one `sync-collection` report said: the server's token for the state
+/// it describes, the members present (changed since the token asked about,
+/// or every member on an initial report) and the members deleted since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    pub sync_token: String,
+    pub members: Vec<ContactRef>,
+    pub deleted: Vec<String>,
+    /// The server answered 507 `number-of-matches-within-limits` for the
+    /// collection: the report is incomplete and its token must not be used.
+    pub truncated: bool,
 }
 
 /// One member of an address book as the listing reports it: its href and
@@ -267,20 +371,23 @@ impl CardDavClient {
             .propfind(token, principal_url, "0", ADDRESSBOOK_HOME_BODY)
             .await?;
         let responses = parse_multistatus(&home_response.body)?;
-        let addressbook_home_href = responses
+        let addressbook_home_hrefs: Vec<String> = responses
             .iter()
-            .find_map(|r| r.addressbook_home.clone())
-            .ok_or_else(|| {
-                CardDavError::InvalidData(
-                    "principal response omitted addressbook-home-set".to_owned(),
-                )
-            })?;
+            .find(|r| !r.addressbook_homes.is_empty())
+            .map(|r| r.addressbook_homes.clone())
+            .unwrap_or_default();
+        let addressbook_home_href = addressbook_home_hrefs.first().cloned().ok_or_else(|| {
+            CardDavError::InvalidData("principal response omitted addressbook-home-set".to_owned())
+        })?;
 
         // Resolve once now to reject an off-origin home-set before caching it.
-        self.resolve_href(&addressbook_home_href)?;
+        for home in &addressbook_home_hrefs {
+            self.resolve_href(home)?;
+        }
         let discovery = DavDiscovery {
             principal_href,
             addressbook_home_href,
+            addressbook_home_hrefs,
         };
         self.discovery_insert(key, &discovery);
         Ok(discovery)
@@ -291,30 +398,188 @@ impl CardDavClient {
         token: &str,
     ) -> Result<Vec<DavAddressBook>, CardDavError> {
         let discovery = self.discover(token).await?;
-        let home_url = self.resolve_href(&discovery.addressbook_home_href)?;
-        let response = self
-            .propfind(token, home_url, "1", LIST_ADDRESSBOOKS_BODY)
-            .await?;
-        let parsed = parse_multistatus(&response.body)?;
-        let home_normalized = normalize_href(&discovery.addressbook_home_href);
+        let me = self.href_path(&discovery.principal_href)?;
+        // Paths are compared decoded (`@` and `%40` are one account); a home
+        // named twice is read once, and a book reached through two homes is
+        // listed once.
+        let mut homes: Vec<(String, String)> = Vec::new();
+        for home in &discovery.addressbook_home_hrefs {
+            let path = self.href_path(home)?;
+            if !homes.iter().any(|(_, known)| *known == path) {
+                homes.push((home.clone(), path));
+            }
+        }
+        let home_paths: Vec<String> = homes.iter().map(|(_, path)| path.clone()).collect();
+        let mut seen = HashSet::new();
         let mut books = Vec::new();
-        for item in parsed {
-            let Some(href) = item.href else { continue };
-            if !item.is_addressbook || normalize_href(&href) == home_normalized {
+        for (index, (home, _)) in homes.iter().enumerate() {
+            let home_url = self.resolve_href(home)?;
+            let response = match self
+                .propfind(token, home_url, "1", LIST_ADDRESSBOOKS_BODY)
+                .await
+            {
+                Ok(response) => response,
+                // A secondary home comes from a cached discovery; when the
+                // server no longer grants it (a share revoked since), the
+                // caller's own books are still theirs to list. Drop the cached
+                // discovery so the next call re-reads the home set.
+                Err(error @ (CardDavError::Forbidden | CardDavError::NotFound)) if index > 0 => {
+                    debug!(%error, "a secondary address-book home is no longer reachable; skipped");
+                    self.evict(token);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for item in parse_multistatus(&response.body)? {
+                let Some(href) = item.href else { continue };
+                let path = self.href_path(&href)?;
+                if !item.is_addressbook || home_paths.contains(&path) || !seen.insert(path) {
+                    continue;
+                }
+                let display_name = item
+                    .display_name
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| href_tail(&href).unwrap_or_else(|| "Contacts".to_owned()));
+                let owner = item.owner.filter(|owner| !owner.is_empty());
+                let shared = owner
+                    .as_deref()
+                    .and_then(|owner| self.href_path(owner).ok())
+                    .is_some_and(|owner| owner != me);
+                let mut privileges = item.privileges;
+                privileges.sort();
+                privileges.dedup();
+                books.push(DavAddressBook {
+                    href,
+                    display_name,
+                    ctag: item.ctag.filter(|ctag| !ctag.is_empty()),
+                    owner,
+                    shared,
+                    rights: Rights::classify(&privileges),
+                    privileges,
+                });
+            }
+        }
+        // The caller's own books first, then the ones shared with them, each
+        // group by name.
+        books.sort_by(|a, b| {
+            (a.shared, &a.display_name, &a.href).cmp(&(b.shared, &b.display_name, &b.href))
+        });
+        Ok(books)
+    }
+
+    /// Whether `href` names an address book the caller may read, from one
+    /// `PROPFIND` with `Depth: 0`. A book the caller has no right to is a 404
+    /// or 403 from Stalwart, which arrive as errors; a collection that is not
+    /// an address book (a home) answers `false`.
+    pub async fn is_addressbook(&self, token: &str, href: &str) -> Result<bool, CardDavError> {
+        let url = self.resolve_href(href)?;
+        let path = normalize_href(&decoded_path(&url));
+        let response = self.propfind(token, url, "0", RESOURCETYPE_BODY).await?;
+        let mut found = None;
+        for item in parse_multistatus(&response.body)? {
+            let Some(item_href) = item.href.as_deref() else {
+                continue;
+            };
+            // A status-only response (a 507 marker) says nothing about the
+            // resource's type; the propstat response does.
+            if item.status.is_some_and(|status| status >= 400) || found.is_some() {
                 continue;
             }
-            self.resolve_href(&href)?;
-            let display_name = item
-                .display_name
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| href_tail(&href).unwrap_or_else(|| "Contacts".to_owned()));
-            books.push(DavAddressBook {
-                href,
-                display_name,
-                ctag: item.ctag.filter(|ctag| !ctag.is_empty()),
-            });
+            if let Ok(item_url) = self.resolve_href(item_href)
+                && normalize_href(&decoded_path(&item_url)) == path
+            {
+                found = Some(item.is_addressbook);
+            }
         }
-        Ok(books)
+        found.ok_or(CardDavError::NotFound)
+    }
+
+    /// RFC 6578 `sync-collection` on one address book: every member with its
+    /// `ETag` when `since` is `None`, else the members changed and the members
+    /// deleted since the server state `since` names, plus the server's token
+    /// for the state reported. Present members are confined to the book as
+    /// [`list_contact_refs`](Self::list_contact_refs) confines a listing; the
+    /// collection's own response (a renamed book) is not a member. Stalwart
+    /// reports the account's deleted paths for *every* address book in one
+    /// book's report, so a tombstone outside the book is dropped without
+    /// being held against the request. On Stalwart a token it does not
+    /// recognise is answered as an initial report, not refused, so callers
+    /// must validate what they send.
+    pub async fn sync_collection(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        since: Option<&str>,
+    ) -> Result<SyncReport, CardDavError> {
+        let book_url = self.resolve_href(addressbook_href)?;
+        let book_path = normalize_href(&decoded_path(&book_url));
+        let method = Method::from_bytes(b"REPORT")
+            .map_err(|e| CardDavError::InvalidData(format!("REPORT method: {e}")))?;
+        let response = self
+            .send(
+                token,
+                self.http
+                    .request(method, book_url)
+                    .header("Depth", "0")
+                    .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                    .header(ACCEPT, "application/xml")
+                    .body(sync_collection_body(since)),
+            )
+            .await?;
+        ensure_multistatus(response.status)?;
+        let parsed = parse_multistatus_full(&response.body)?;
+        let mut members = Vec::new();
+        let mut deleted = Vec::new();
+        let mut truncated = false;
+        let mut outside = 0usize;
+        for item in parsed.responses {
+            let Some(href) = item.href else { continue };
+            if item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16()) {
+                truncated = true;
+                continue;
+            }
+            let Ok(url) = self.resolve_href(&href) else {
+                outside += 1;
+                continue;
+            };
+            let path = decoded_path(&url);
+            if normalize_href(&path) == book_path {
+                continue;
+            }
+            let inside = path.starts_with(&format!("{book_path}/"));
+            match item.status {
+                Some(status) if status == StatusCode::NOT_FOUND.as_u16() => {
+                    if inside {
+                        deleted.push(href);
+                    }
+                }
+                Some(status) if status >= 400 => {}
+                _ if !inside => outside += 1,
+                _ if item.is_collection => {}
+                _ => members.push(ContactRef {
+                    href,
+                    etag: item.etag.filter(|etag| !etag.is_empty()),
+                }),
+            }
+        }
+        if members.is_empty() && deleted.is_empty() && outside > 0 {
+            return Err(CardDavError::InvalidData(format!(
+                "the server reported {outside} change(s) outside {addressbook_href}; the href does not name the book the server answered for"
+            )));
+        }
+        let sync_token = parsed
+            .sync_token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                CardDavError::InvalidData("sync-collection response omitted sync-token".to_owned())
+            })?;
+        Ok(SyncReport {
+            sync_token,
+            members,
+            deleted,
+            truncated,
+        })
     }
 
     /// List every card in an address book, rendered in `version` when one is
@@ -352,6 +617,14 @@ impl CardDavClient {
         let mut outside = 0usize;
         for item in parse_multistatus(&response.body)? {
             let Some(href) = item.href else { continue };
+            // Stalwart caps every listing at its `max-results` and marks the
+            // cut with a 507 for the collection. A cut listing presented as
+            // the book is the loss paging exists to prevent.
+            if item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16()) {
+                return Err(CardDavError::InvalidData(format!(
+                    "the server truncated the listing of {addressbook_href} (its max-results is below the book's size), so the book cannot be enumerated completely"
+                )));
+            }
             let Ok(url) = self.resolve_href(&href) else {
                 outside += 1;
                 continue;
@@ -826,30 +1099,60 @@ struct ParsedDavResponse {
     etag: Option<String>,
     address_data: Option<String>,
     current_user_principal: Option<String>,
-    addressbook_home: Option<String>,
+    /// Every href of `addressbook-home-set`, each kept separately.
+    addressbook_homes: Vec<String>,
+    /// The href inside `DAV:owner`.
+    owner: Option<String>,
+    /// Local names of the privileges inside `current-user-privilege-set`.
+    privileges: Vec<String>,
+    /// The `DAV:status` directly under the response (no `propstat`): how a
+    /// `sync-collection` report marks a deleted member (404) and how a
+    /// truncated report marks the collection (507).
+    status: Option<u16>,
+    /// The response carried `number-of-matches-within-limits`.
+    truncated: bool,
     is_addressbook: bool,
     is_collection: bool,
+    /// Text of the element being captured, before it is placed.
+    buffer: String,
 }
 
-#[derive(Clone, Copy)]
+/// A whole `multistatus`: its responses and, for a `sync-collection` report,
+/// the `sync-token` the server put beside them.
+#[derive(Default)]
+struct ParsedMultistatus {
+    responses: Vec<ParsedDavResponse>,
+    sync_token: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Capture {
     Href,
     CurrentPrincipal,
     AddressbookHome,
+    Owner,
     DisplayName,
     Ctag,
     Etag,
     AddressData,
+    Status,
+    /// `sync-token` at the `multistatus` level, outside any response.
+    SyncToken,
 }
 
 fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError> {
+    parse_multistatus_full(xml).map(|parsed| parsed.responses)
+}
+
+fn parse_multistatus_full(xml: &[u8]) -> Result<ParsedMultistatus, CardDavError> {
     let mut reader = Reader::from_reader(xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut stack: Vec<String> = Vec::new();
     let mut current: Option<ParsedDavResponse> = None;
     let mut capture: Option<Capture> = None;
-    let mut output = Vec::new();
+    let mut output = ParsedMultistatus::default();
+    let mut sync_token = String::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -858,74 +1161,65 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError>
                 if name == "response" {
                     current = Some(ParsedDavResponse::default());
                 }
+                let parent = stack.last().map(String::as_str);
                 if let Some(item) = current.as_mut() {
-                    if name == "addressbook" {
-                        item.is_addressbook = true;
-                    }
-                    if name == "collection" {
-                        item.is_collection = true;
-                    }
-                    capture = match name.as_str() {
-                        "href" => match stack.last().map(String::as_str) {
-                            Some("current-user-principal") => Some(Capture::CurrentPrincipal),
-                            Some("addressbook-home-set") => Some(Capture::AddressbookHome),
-                            Some("response") => Some(Capture::Href),
-                            _ => capture,
-                        },
-                        "displayname" => Some(Capture::DisplayName),
-                        "getctag" => Some(Capture::Ctag),
-                        "getetag" => Some(Capture::Etag),
-                        "address-data" => Some(Capture::AddressData),
-                        _ => capture,
-                    };
+                    note_marker(item, &name, parent);
+                    capture = capture_for(&name, parent, capture);
+                } else if name == "sync-token" && parent == Some("multistatus") {
+                    capture = Some(Capture::SyncToken);
                 }
                 stack.push(name);
             }
             Ok(Event::Empty(event)) => {
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
                 if let Some(item) = current.as_mut() {
-                    if name == "addressbook" {
-                        item.is_addressbook = true;
-                    }
-                    if name == "collection" {
-                        item.is_collection = true;
-                    }
+                    note_marker(item, &name, stack.last().map(String::as_str));
                 }
             }
             Ok(Event::Text(text)) => {
-                if let (Some(item), Some(kind)) = (current.as_mut(), capture) {
+                if let Some(kind) = capture {
                     let decoded = text
                         .xml10_content()
                         .map_err(|e| CardDavError::Xml(e.to_string()))?;
-                    append_capture(item, kind, decoded.as_ref());
+                    append_text(current.as_mut(), &mut sync_token, kind, decoded.as_ref());
                 }
             }
             Ok(Event::CData(text)) => {
-                if let (Some(item), Some(kind)) = (current.as_mut(), capture) {
+                if let Some(kind) = capture {
                     let decoded = text
                         .xml10_content()
                         .map_err(|e| CardDavError::Xml(e.to_string()))?;
-                    append_capture(item, kind, decoded.as_ref());
+                    append_text(current.as_mut(), &mut sync_token, kind, decoded.as_ref());
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
-                if let (Some(item), Some(kind)) = (current.as_mut(), capture) {
-                    append_general_ref(item, kind, &reference)?;
+                if let Some(kind) = capture {
+                    let text = resolve_general_ref(&reference)?;
+                    append_text(current.as_mut(), &mut sync_token, kind, &text);
                 }
             }
             Ok(Event::End(event)) => {
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
                 if matches!(
                     name.as_str(),
-                    "href" | "displayname" | "getctag" | "getetag" | "address-data"
+                    "href"
+                        | "displayname"
+                        | "getctag"
+                        | "getetag"
+                        | "address-data"
+                        | "status"
+                        | "sync-token"
                 ) {
+                    if let (Some(item), Some(kind)) = (current.as_mut(), capture) {
+                        place_capture(item, kind);
+                    }
                     capture = None;
                 }
                 if name == "response"
                     && let Some(mut item) = current.take()
                 {
                     trim_parsed_response(&mut item);
-                    output.push(item);
+                    output.responses.push(item);
                 }
                 stack.pop();
             }
@@ -935,41 +1229,108 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError>
         }
         buf.clear();
     }
+    output.sync_token = Some(sync_token).filter(|value| !value.trim().is_empty());
     Ok(output)
 }
 
-fn append_general_ref(
-    item: &mut ParsedDavResponse,
+/// Which element's text to capture when `name` opens inside a response, given
+/// its parent; elements that carry no text of interest keep the capture as it
+/// was.
+fn capture_for(name: &str, parent: Option<&str>, previous: Option<Capture>) -> Option<Capture> {
+    match name {
+        "href" => match parent {
+            Some("current-user-principal") => Some(Capture::CurrentPrincipal),
+            Some("addressbook-home-set") => Some(Capture::AddressbookHome),
+            Some("owner") => Some(Capture::Owner),
+            Some("response") => Some(Capture::Href),
+            _ => previous,
+        },
+        "status" if parent == Some("response") => Some(Capture::Status),
+        "displayname" => Some(Capture::DisplayName),
+        "getctag" => Some(Capture::Ctag),
+        "getetag" => Some(Capture::Etag),
+        "address-data" => Some(Capture::AddressData),
+        _ => previous,
+    }
+}
+
+/// Record what an element's presence says about the response: its resource
+/// type, a privilege it holds, or the truncation condition.
+fn note_marker(item: &mut ParsedDavResponse, name: &str, parent: Option<&str>) {
+    match name {
+        "addressbook" => item.is_addressbook = true,
+        "collection" => item.is_collection = true,
+        "number-of-matches-within-limits" => item.truncated = true,
+        _ if parent == Some("privilege") => item.privileges.push(name.to_owned()),
+        _ => {}
+    }
+}
+
+fn append_text(
+    item: Option<&mut ParsedDavResponse>,
+    sync_token: &mut String,
     kind: Capture,
+    text: &str,
+) {
+    match (kind, item) {
+        (Capture::SyncToken, _) => sync_token.push_str(text),
+        (_, Some(item)) => append_capture(item, kind, text),
+        (_, None) => {}
+    }
+}
+
+fn resolve_general_ref(
     reference: &quick_xml::events::BytesRef<'_>,
-) -> Result<(), CardDavError> {
+) -> Result<String, CardDavError> {
     if let Some(character) = reference
         .resolve_char_ref()
         .map_err(|error| CardDavError::Xml(error.to_string()))?
     {
-        append_capture(item, kind, &character.to_string());
-        return Ok(());
+        return Ok(character.to_string());
     }
     let decoded = reference
         .decode()
         .map_err(|error| CardDavError::Xml(error.to_string()))?;
-    let replacement = quick_xml::escape::resolve_xml_entity(decoded.as_ref())
-        .ok_or_else(|| CardDavError::Xml(format!("unsupported XML entity reference: {decoded}")))?;
-    append_capture(item, kind, replacement);
-    Ok(())
+    quick_xml::escape::resolve_xml_entity(decoded.as_ref())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| CardDavError::Xml(format!("unsupported XML entity reference: {decoded}")))
 }
 
 fn append_capture(item: &mut ParsedDavResponse, capture: Capture, text: &str) {
     let field = match capture {
         Capture::Href => &mut item.href,
         Capture::CurrentPrincipal => &mut item.current_user_principal,
-        Capture::AddressbookHome => &mut item.addressbook_home,
+        Capture::Owner => &mut item.owner,
         Capture::DisplayName => &mut item.display_name,
         Capture::Ctag => &mut item.ctag,
         Capture::Etag => &mut item.etag,
         Capture::AddressData => &mut item.address_data,
+        // Placed when the element ends: one entry per href, one status.
+        Capture::AddressbookHome | Capture::Status | Capture::SyncToken => {
+            item.buffer.push_str(text);
+            return;
+        }
     };
     field.get_or_insert_with(String::new).push_str(text);
+}
+
+/// Move a buffered element's text where it belongs when the element ends.
+fn place_capture(item: &mut ParsedDavResponse, capture: Capture) {
+    let text = std::mem::take(&mut item.buffer);
+    let text = text.trim();
+    match capture {
+        Capture::AddressbookHome if !text.is_empty() => {
+            item.addressbook_homes.push(text.to_owned());
+        }
+        // `HTTP/1.1 404 Not Found`: the code is the second word.
+        Capture::Status => {
+            item.status = text
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse::<u16>().ok());
+        }
+        _ => {}
+    }
 }
 
 fn trim_parsed_response(item: &mut ParsedDavResponse) {
@@ -979,7 +1340,7 @@ fn trim_parsed_response(item: &mut ParsedDavResponse) {
         &mut item.ctag,
         &mut item.etag,
         &mut item.current_user_principal,
-        &mut item.addressbook_home,
+        &mut item.owner,
     ]
     .into_iter()
     .flatten()
@@ -1030,6 +1391,9 @@ const fn is_illegal_xml_char(value: char) -> bool {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::fake_stalwart::{
+        FakeStalwart, OWNER_PRIVILEGES, READ_PRIVILEGES, READ_WRITE_PRIVILEGES,
+    };
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1053,7 +1417,7 @@ mod tests {
             parsed[0].current_user_principal.as_deref(),
             Some("/principals/u/")
         );
-        assert_eq!(parsed[0].addressbook_home.as_deref(), Some("/dav/card/u/"));
+        assert_eq!(parsed[0].addressbook_homes, vec!["/dav/card/u/".to_owned()]);
         assert!(parsed[1].is_addressbook);
         assert_eq!(parsed[1].display_name.as_deref(), Some("Personal & Shared"));
     }
@@ -1211,11 +1575,320 @@ mod tests {
     }
 
     #[test]
+    fn parses_owner_privileges_status_truncation_and_sync_token() {
+        let xml = br#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:response><d:href>/dav/card/o/team/</d:href><d:propstat><d:prop>
+    <d:resourcetype><d:collection/><card:addressbook/></d:resourcetype>
+    <d:owner><d:href>/dav/pal/o/</d:href></d:owner>
+    <d:current-user-privilege-set><d:privilege><d:read/></d:privilege><d:privilege><d:read-current-user-privilege-set/></d:privilege><d:privilege><d:write-content/></d:privilege></d:current-user-privilege-set>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+  <d:response><d:href>/dav/card/o/team/gone.vcf</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>
+  <d:response><d:href>/dav/card/o/team/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error></d:response>
+  <d:sync-token>urn:stalwart:davsync:2a</d:sync-token>
+</d:multistatus>"#;
+        let parsed = parse_multistatus_full(xml).unwrap();
+        assert_eq!(
+            parsed.sync_token.as_deref(),
+            Some("urn:stalwart:davsync:2a")
+        );
+        assert_eq!(parsed.responses.len(), 3);
+        let book = &parsed.responses[0];
+        assert_eq!(book.owner.as_deref(), Some("/dav/pal/o/"));
+        assert_eq!(
+            book.privileges,
+            vec!["read", "read-current-user-privilege-set", "write-content"]
+        );
+        assert_eq!(book.status, None, "a propstat status is not the response's");
+        assert_eq!(parsed.responses[1].status, Some(404));
+        assert!(!parsed.responses[1].truncated);
+        assert_eq!(parsed.responses[2].status, Some(507));
+        assert!(parsed.responses[2].truncated);
+        let plain = parse_multistatus_full(
+            br#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/x/</d:href></d:response></d:multistatus>"#,
+        )
+        .unwrap();
+        assert!(plain.sync_token.is_none());
+    }
+
+    #[test]
+    fn every_home_set_href_is_kept_separately() {
+        let xml = br#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>/dav/pal/u/</d:href><d:propstat><d:prop><card:addressbook-home-set><d:href>/dav/card/u/</d:href><d:href>/dav/card/o/</d:href></card:addressbook-home-set></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert_eq!(
+            parsed[0].addressbook_homes,
+            vec!["/dav/card/u/".to_owned(), "/dav/card/o/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn rights_follow_stalwarts_privilege_spellings() {
+        let set = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            Rights::classify(&set(&["all", "read", "write"])),
+            Rights::Owner
+        );
+        assert_eq!(
+            Rights::classify(&set(&["read", "read-current-user-privilege-set"])),
+            Rights::Read
+        );
+        assert_eq!(
+            Rights::classify(&set(&[
+                "read",
+                "read-current-user-privilege-set",
+                "write",
+                "write-content",
+                "write-properties"
+            ])),
+            Rights::ReadWrite
+        );
+        // `DAV:write-content` alone: create and update, no delete.
+        assert_eq!(
+            Rights::classify(&set(&["read", "write-properties", "write-content"])),
+            Rights::ReadWrite
+        );
+        assert_eq!(Rights::classify(&set(&["read", "write"])), Rights::Custom);
+        assert_eq!(Rights::classify(&set(&["write-content"])), Rights::Custom);
+        // `Acl::Share` renders `read-acl` + `write-acl`; a sharer is not a
+        // plain reader.
+        assert_eq!(
+            Rights::classify(&set(&["read", "read-acl", "write-acl"])),
+            Rights::Custom
+        );
+        assert_eq!(Rights::classify(&set(&["read", "bind"])), Rights::Custom);
+        assert_eq!(Rights::classify(&set(&[])), Rights::None);
+        assert_eq!(
+            serde_json::to_value(Rights::ReadWrite).unwrap(),
+            "read-write"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_books_are_listed_with_owner_and_rights_after_the_callers_own() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.add_book(
+                "/dav/card/u/zeta/",
+                "Zeta",
+                "/dav/pal/u/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/u/default/",
+                "Contacts",
+                "/dav/pal/u/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/o/team/",
+                "Team",
+                "/dav/pal/o/",
+                READ_WRITE_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/o/board/",
+                "Board",
+                "/dav/pal/o/",
+                READ_PRIVILEGES,
+                true,
+            );
+        });
+        let client = fake.client();
+        let books = client.list_address_books("test-token").await.unwrap();
+        let summary: Vec<(&str, bool, Rights)> = books
+            .iter()
+            .map(|b| (b.display_name.as_str(), b.shared, b.rights))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Contacts", false, Rights::Owner),
+                ("Zeta", false, Rights::Owner),
+                ("Board", true, Rights::Read),
+                ("Team", true, Rights::ReadWrite),
+            ]
+        );
+        let team = books.iter().find(|b| b.display_name == "Team").unwrap();
+        assert_eq!(team.owner.as_deref(), Some("/dav/pal/o/"));
+        assert_eq!(team.href, "/dav/card/o/team/");
+        assert!(team.privileges.iter().any(|p| p == "write"));
+        let board = books.iter().find(|b| b.display_name == "Board").unwrap();
+        assert!(!board.privileges.iter().any(|p| p == "write-content"));
+        assert_eq!(
+            fake.with(|state| state
+                .requests
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()),
+            3,
+            "discovery, principal, one home"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_assisted_discovery_off_every_home_is_listed_and_a_book_appears_once() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.assisted_discovery = false;
+            state.homes = vec![
+                "/dav/card/u/".to_owned(),
+                "/dav/card/o/".to_owned(),
+                "/dav/card/u/".to_owned(),
+            ];
+            state.add_book(
+                "/dav/card/u/default/",
+                "Contacts",
+                "/dav/pal/u/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/o/team/",
+                "Team",
+                "/dav/pal/o/",
+                READ_PRIVILEGES,
+                true,
+            );
+        });
+        let client = fake.client();
+        let discovery = client.discover("test-token").await.unwrap();
+        assert_eq!(discovery.addressbook_home_href, "/dav/card/u/");
+        assert_eq!(discovery.addressbook_home_hrefs.len(), 3);
+        let books = client.list_address_books("test-token").await.unwrap();
+        let hrefs: Vec<&str> = books.iter().map(|b| b.href.as_str()).collect();
+        assert_eq!(hrefs, vec!["/dav/card/u/default/", "/dav/card/o/team/"]);
+        assert!(books[1].shared && books[1].rights == Rights::Read);
+        assert_eq!(
+            fake.with(|state| state
+                .requests
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()),
+            4,
+            "discovery, principal, two distinct homes: the repeated home is read once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secondary_home_the_server_no_longer_grants_is_skipped_and_rediscovered() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.assisted_discovery = false;
+            state.homes = vec!["/dav/card/u/".to_owned(), "/dav/card/o/".to_owned()];
+            state.add_book(
+                "/dav/card/u/default/",
+                "Contacts",
+                "/dav/pal/u/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/o/team/",
+                "Team",
+                "/dav/pal/o/",
+                READ_PRIVILEGES,
+                true,
+            );
+        });
+        let client = fake.client();
+        assert_eq!(
+            client.list_address_books("test-token").await.unwrap().len(),
+            2
+        );
+        // The share is revoked: the other account's home now answers 403, and
+        // the cached discovery still names it.
+        fake.with(|state| state.forbidden_prefix = Some("/dav/card/o/".to_owned()));
+        let books = client.list_address_books("test-token").await.unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        assert_eq!(books[0].href, "/dav/card/u/default/");
+        // The eviction makes the next call discover again; the server now
+        // advertises one home and nothing is skipped.
+        fake.with(|state| state.homes = vec!["/dav/card/u/".to_owned()]);
+        let before = fake.with(|state| state.requests.len());
+        let books = client.list_address_books("test-token").await.unwrap();
+        assert_eq!(books.len(), 1);
+        let propfinds = fake.with(|state| {
+            state.requests[before..]
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()
+        });
+        assert_eq!(propfinds, 3, "discovery, principal, one home");
+        // The caller's own home failing is still an error.
+        fake.with(|state| state.forbidden_prefix = Some("/dav/card/u/".to_owned()));
+        client.evict("test-token");
+        assert!(matches!(
+            client.list_address_books("test-token").await.unwrap_err(),
+            CardDavError::Forbidden
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_listing_the_server_truncates_is_refused_not_answered_as_complete() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            for n in 0..30 {
+                state.seed(
+                    &format!("/dav/card/u/default/{n:03}.vcf"),
+                    &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{n}\r\nFN:N {n}\r\nEND:VCARD\r\n"),
+                );
+            }
+            state.max_results = Some(20);
+        });
+        let client = fake.client();
+        let error = client
+            .list_contact_refs("test-token", "/dav/card/u/default/")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated"), "{error}");
+        fake.with(|state| state.max_results = Some(30));
+        let listing = client
+            .list_contact_refs("test-token", "/dav/card/u/default/")
+            .await
+            .unwrap();
+        assert_eq!(listing.members.len(), 30);
+    }
+
+    #[tokio::test]
+    async fn an_encoded_owner_href_still_marks_the_callers_own_book_as_not_shared() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.canonical_encoding = true;
+            state.principal = "/dav/pal/julian@example.test/".to_owned();
+            state.homes = vec!["/dav/card/julian@example.test/".to_owned()];
+            state.add_book(
+                "/dav/card/julian@example.test/default/",
+                "Contacts",
+                "/dav/pal/julian@example.test/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/other@example.test/team/",
+                "Team",
+                "/dav/pal/other@example.test/",
+                READ_PRIVILEGES,
+                true,
+            );
+        });
+        let client = fake.client();
+        let books = client.list_address_books("test-token").await.unwrap();
+        assert_eq!(books.len(), 2);
+        assert!(!books[0].shared && books[0].rights == Rights::Owner);
+        assert!(books[0].href.contains("%40"), "{}", books[0].href);
+        assert!(books[1].shared && books[1].rights == Rights::Read);
+    }
+
+    #[test]
     fn discovery_cache_never_exceeds_its_hard_cap() {
         let client = CardDavClient::new("https://dav.example.test", None, 1024).unwrap();
         let discovery = DavDiscovery {
             principal_href: "/principals/user/".to_owned(),
             addressbook_home_href: "/dav/card/user/".to_owned(),
+            addressbook_home_hrefs: vec!["/dav/card/user/".to_owned()],
         };
         for index in 0..(DISCOVERY_CAP + 10) {
             let mut key = [0_u8; 32];

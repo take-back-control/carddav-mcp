@@ -21,8 +21,9 @@ use tracing::{Instrument as _, Span};
 use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
-use crate::carddav_client::{CardDavClient, DavContact};
+use crate::carddav_client::{CardDavClient, DavContact, Rights};
 use crate::contact_page;
+use crate::contact_sync;
 use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
@@ -187,12 +188,32 @@ pub struct WhoamiResult {
     pub addressbook_home_href: String,
 }
 
+/// One address book the caller can reach: their own, or one another account
+/// shared with them.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct AddressBookSummary {
+    /// Last segment of `href`, for display. Not unique once shared books are
+    /// listed (another account's book may also be `default`); tools take
+    /// `href`.
     pub id: String,
     pub href: String,
     pub name: String,
     pub ctag: Option<String>,
+    /// Principal href of the account that owns the book.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// True when the book belongs to another account and is shared with the
+    /// caller. Contact tools take its href like any other; the server's ACL
+    /// decides what they may do.
+    pub shared: bool,
+    /// What the server lets the caller do here: `owner`, `read-write`
+    /// (create and update; delete needs `write` in `privileges`), `read`
+    /// (every write is refused with 403 and nothing changes), `custom` or
+    /// `none`.
+    pub rights: Rights,
+    /// The server's `current-user-privilege-set` for the caller, by local
+    /// name.
+    pub privileges: Vec<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -228,6 +249,51 @@ pub struct GetContactParams {
     /// rendering (3.0 here); see `list_contacts`.
     #[serde(default)]
     pub version: Option<Version>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SyncContactsParams {
+    /// Address-book href returned by `list_address_books`.
+    pub addressbook_href: String,
+    /// `sync_token` from the previous call. Omit for the initial sync, which
+    /// reports every card in the book. The token is opaque and bound to this
+    /// address book; one this server did not issue, or issued for another
+    /// book, is refused with instructions to start over.
+    #[serde(default)]
+    pub sync_token: Option<String>,
+    /// Maximum entries (changed cards plus deletions) per call. Defaults to
+    /// 25 and is capped at 100. Call again with the returned `sync_token`
+    /// until `complete` is true.
+    #[serde(default = "default_contact_limit")]
+    pub limit: usize,
+    /// vCard version to return changed cards in. Omit for the server's
+    /// default rendering (3.0 here); see `list_contacts`.
+    #[serde(default)]
+    pub version: Option<Version>,
+}
+
+/// One page of changes to an address book since a sync token.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ContactSyncResult {
+    /// Cards added or changed since the token: apply each by href.
+    pub contacts: Vec<ContactSummary>,
+    /// Hrefs of cards deleted since the token: remove each.
+    pub deleted: Vec<String>,
+    /// Pass back as `sync_token` next time. While `complete` is false it
+    /// continues this pass; once true it starts the next one, reporting what
+    /// changed since this pass began.
+    pub sync_token: String,
+    /// True when this pass has reported everything it has. False means more
+    /// pages follow: call again with `sync_token` before doing anything else.
+    pub complete: bool,
+    /// True on an initial sync (no token given): `contacts` is then the
+    /// book's content, not a delta.
+    pub initial: bool,
+    /// Entries in the whole pass, across its pages.
+    pub changes: usize,
+    /// Changed cards of this page that had no body when fetched: deleted in
+    /// between. The next pass reports them in `deleted`. Usually 0.
+    pub missing: usize,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -465,7 +531,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List every CardDAV address book available to the authenticated user.",
+        description = "List every CardDAV address book the authenticated user can reach: their own and the ones other accounts shared with them, each with `owner`, `shared` and `rights` (`owner`, `read-write`, `read`, `custom`, `none`). Contact tools take any of these hrefs; the server's ACL decides what each permits.",
         annotations(
             title = "List address books",
             read_only_hint = true,
@@ -496,6 +562,10 @@ impl CardDavMcpService {
                     href: book.href,
                     name: book.display_name,
                     ctag: book.ctag,
+                    owner: book.owner,
+                    shared: book.shared,
+                    rights: book.rights,
+                    privileges: book.privileges,
                 })
                 .collect::<Vec<_>>();
             count = Some(books.len());
@@ -904,6 +974,54 @@ impl CardDavMcpService {
     }
 
     #[tool(
+        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with bodies and ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
+        annotations(title = "Sync contacts", read_only_hint = true, idempotent_hint = true)
+    )]
+    async fn sync_contacts(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<SyncContactsParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let user = identity_from_ctx(&ctx)
+            .and_then(|identity| identity.email)
+            .unwrap_or_default();
+        let resource = params.addressbook_href.clone();
+        let span = make_tool_span("sync_contacts", &user, Some(&resource));
+        let mut count = None;
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let limit = validated_limit(params.limit)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let output = contact_sync::sync_page(
+                &self.carddav,
+                &token.0,
+                &params.addressbook_href,
+                params.sync_token.as_deref(),
+                limit,
+                params.version,
+            )
+            .await?;
+            let result = sync_result(output);
+            count = Some(result.contacts.len() + result.deleted.len());
+            structured_result(&result)
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "sync_contacts",
+            &user,
+            Some(&resource),
+            started,
+            count,
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
         description = "Permanently delete one CardDAV contact by href, optionally requiring its current ETag.",
         annotations(
             title = "Delete contact",
@@ -959,7 +1077,7 @@ impl CardDavMcpService {
 impl ServerHandler for CardDavMcpService {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "carddav-mcp: list, search, create, update, and delete contacts in the authenticated user's Stalwart CardDAV address books. Call list_address_books first and pass its hrefs to contact tools.",
+            "carddav-mcp: list, search, sync, create, update, and delete contacts in the authenticated user's Stalwart CardDAV address books, their own and the ones shared with them. Call list_address_books first and pass its hrefs to contact tools; its `rights` field says what the server permits on each book.",
         )
     }
 }
@@ -1009,6 +1127,19 @@ fn page_result(page: contact_page::PageOutput) -> ContactPageResult {
         ctag: page.ctag,
         changed_since_cursor: page.changed_since_cursor,
         missing: page.missing,
+    }
+}
+
+/// The tool's view of one sync page.
+fn sync_result(output: contact_sync::SyncOutput) -> ContactSyncResult {
+    ContactSyncResult {
+        contacts: output.contacts.into_iter().map(contact_summary).collect(),
+        deleted: output.deleted,
+        sync_token: output.sync_token,
+        complete: output.complete,
+        initial: output.initial,
+        changes: output.changes,
+        missing: output.missing,
     }
 }
 
@@ -1118,6 +1249,73 @@ mod tests {
         let json = serde_json::to_value(&done).unwrap();
         assert_eq!(json["complete"], true);
         assert!(json.get("next_cursor").is_none(), "absent, not null");
+    }
+
+    #[test]
+    fn sync_params_take_an_optional_token_and_the_result_names_its_signals() {
+        let params: SyncContactsParams =
+            serde_json::from_str(r#"{"addressbook_href": "/dav/card/u/default/"}"#).unwrap();
+        assert!(params.sync_token.is_none());
+        assert_eq!(params.limit, 25);
+        let schema = serde_json::to_value(schemars::schema_for!(SyncContactsParams)).unwrap();
+        for field in ["addressbook_href", "sync_token", "limit", "version"] {
+            assert!(schema["properties"].get(field).is_some(), "{field}");
+        }
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, vec!["addressbook_href"]);
+        let result = sync_result(contact_sync::SyncOutput {
+            contacts: Vec::new(),
+            deleted: vec!["/dav/card/u/default/a.vcf".to_owned()],
+            sync_token: "s1.00".to_owned(),
+            complete: false,
+            initial: false,
+            changes: 7,
+            missing: 0,
+        });
+        let json = serde_json::to_value(&result).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["initial"], false);
+        assert_eq!(json["changes"], 7);
+        assert_eq!(json["sync_token"], "s1.00");
+        assert_eq!(json["deleted"][0], "/dav/card/u/default/a.vcf");
+    }
+
+    #[test]
+    fn an_address_book_summary_reports_owner_sharing_and_rights() {
+        let own = AddressBookSummary {
+            id: "default".to_owned(),
+            href: "/dav/card/u/default/".to_owned(),
+            name: "Contacts".to_owned(),
+            ctag: None,
+            owner: Some("/dav/pal/u/".to_owned()),
+            shared: false,
+            rights: Rights::Owner,
+            privileges: vec!["all".to_owned(), "read".to_owned()],
+        };
+        let json = serde_json::to_value(&own).unwrap();
+        assert_eq!(json["rights"], "owner");
+        assert_eq!(json["shared"], false);
+        assert_eq!(json["owner"], "/dav/pal/u/");
+        let shared = AddressBookSummary {
+            rights: Rights::ReadWrite,
+            shared: true,
+            owner: None,
+            ..own
+        };
+        let json = serde_json::to_value(&shared).unwrap();
+        assert_eq!(json["rights"], "read-write");
+        assert_eq!(json["shared"], true);
+        assert!(json.get("owner").is_none(), "absent, not null");
+        let schema = serde_json::to_value(schemars::schema_for!(AddressBooksResult)).unwrap();
+        let book = &schema["$defs"]["AddressBookSummary"]["properties"];
+        for field in ["owner", "shared", "rights", "privileges"] {
+            assert!(book.get(field).is_some(), "{field}");
+        }
     }
 
     #[test]

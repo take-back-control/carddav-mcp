@@ -696,14 +696,16 @@ pub struct ContactPatch {
     /// Must equal the stored UID when supplied; a UID never changes on update.
     #[serde(default)]
     pub uid: Option<String>,
-    /// Convert the card to this vCard version. Omit to keep the stored one.
+    /// vCard version to write the card in. Omit for 3.0 on create, and on
+    /// update for the version the stored data is in (3.0 for Apple cards),
+    /// which is what readers that do not ask for a version receive here.
     /// Conversion refuses, rather than drops, properties the target cannot hold.
     #[serde(default)]
     pub version: Option<Version>,
     /// Display name (`FN`). Required on create; cannot be cleared.
     #[serde(default)]
     pub full_name: Option<String>,
-    /// `N` family-name component. Other components of `N` are kept.
+    /// `N` given-name component. Other components of `N` are kept.
     #[serde(default)]
     pub given_name: Patch<String>,
     #[serde(default)]

@@ -25,6 +25,26 @@
 //! (with `getctag`) and its members (with `getetag`); `addressbook-multiget`
 //! renders the named members and answers a 404 `propstat` for one that is
 //! gone; `ctag` moves on every store or delete.
+//!
+//! For sharing and sync: discovery (`/.well-known/carddav`, the principal,
+//! one or more homes), a home listing with `owner` and
+//! `current-user-privilege-set` per book (shared books appear under the
+//! caller's home when `assisted_discovery` is on, as Stalwart does), 403 on
+//! every write to a `read_only` book, and `sync-collection` over a change
+//! log with Stalwart's token shape and its quirks: an unparseable token is
+//! answered as an initial report; a parseable one is a delta since its id,
+//! whether or not such a state existed; the account's deleted paths are
+//! reported in every book's report (tombstones are account-wide); a listing
+//! or report over `max_results` entries is cut with a 507 for the
+//! collection; a book under `invisible_prefix` (one the caller may not read,
+//! in an account that shares another) is a 404 to `PROPFIND` and an empty
+//! 207 to a sync report. Not emulated, each a place a defect could hide: the
+//! collection's own response in a *delta* appears here on every report where
+//! Stalwart emits it only when the container changed; a `sync-collection` on
+//! a home lists the home's cards here where Stalwart lists its collections;
+//! a `limit` in the request is ignored here (the client never sends one);
+//! the account-level 403 for an account that shares nothing is
+//! `forbidden_prefix`, set by the test, not derived from `books`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -47,6 +67,46 @@ pub struct Stored {
     pub properties: Vec<crate::vcard::Property>,
     pub etag: String,
 }
+
+/// An address book the home listing knows about.
+#[derive(Debug, Clone)]
+pub struct Book {
+    pub display_name: String,
+    /// Principal href of the owning account.
+    pub owner: String,
+    /// Local names in the caller's `current-user-privilege-set`.
+    pub privileges: Vec<&'static str>,
+    /// Every PUT and DELETE under the book answers 403.
+    pub read_only: bool,
+}
+
+/// What Stalwart renders for a member of the owning account.
+pub const OWNER_PRIVILEGES: &[&str] = &[
+    "all",
+    "read",
+    "write",
+    "write-properties",
+    "write-content",
+    "unlock",
+    "read-acl",
+    "read-current-user-privilege-set",
+    "write-acl",
+    "bind",
+    "unbind",
+];
+/// What Stalwart renders for a `DAV:read` grant.
+pub const READ_PRIVILEGES: &[&str] = &["read", "read-current-user-privilege-set"];
+/// What Stalwart renders for a `DAV:read` + `DAV:write` + `DAV:write-content`
+/// grant.
+pub const READ_WRITE_PRIVILEGES: &[&str] = &[
+    "read",
+    "read-current-user-privilege-set",
+    "write",
+    "write-content",
+    "write-properties",
+];
+
+const SYNC_TOKEN_PREFIX: &str = "urn:stalwart:davsync:";
 
 #[derive(Debug)]
 pub struct State {
@@ -82,6 +142,34 @@ pub struct State {
     /// (`@`) while the listing spelled them encoded, a server inconsistent
     /// between its two responses.
     pub multiget_decoded_hrefs: bool,
+    /// The caller's principal href.
+    pub principal: String,
+    /// The caller's `addressbook-home-set`; more than one when assisted
+    /// discovery is off and the caller can reach another account.
+    pub homes: Vec<String>,
+    /// List books shared from other accounts under the caller's own home.
+    pub assisted_discovery: bool,
+    /// Books by path (with trailing slash). A card under no registered book
+    /// is still served; only the home listing and `read_only` need this.
+    pub books: BTreeMap<String, Book>,
+    /// Every store or delete appends `(change id, path)`; the sync token is
+    /// the latest id.
+    pub changes: Vec<(u64, String)>,
+    change_id: u64,
+    /// Stalwart's `max-results`: a listing or a sync report over this many
+    /// entries is cut and marked with a 507 for the collection.
+    pub max_results: Option<usize>,
+    /// Paths under this prefix are a book the caller may not read inside an
+    /// account that shares another with them: `PROPFIND` answers 404, a sync
+    /// report is empty with a token, writes answer 403.
+    pub invisible_prefix: Option<String>,
+    /// Put a response for the collection itself at the head of every sync
+    /// report, as a server reporting the container does; it is not a member.
+    pub sync_reports_collection: bool,
+    /// A card removed from the store right after a sync report listed it.
+    pub vanish_after_report: Option<String>,
+    /// Every request served, `(method, path)`, in order.
+    pub requests: Vec<(String, String)>,
     next_etag: u64,
 }
 
@@ -175,6 +263,8 @@ impl State {
         }
         self.next_etag += 1;
         self.ctag += 1;
+        self.change_id += 1;
+        self.changes.push((self.change_id, path.to_owned()));
         let etag = format!("\"{}\"", self.next_etag);
         self.cards.insert(
             path.to_owned(),
@@ -184,6 +274,44 @@ impl State {
             },
         );
         etag
+    }
+
+    /// Record a deletion in the change log, as the DELETE arm does. Tests
+    /// that remove a card from `cards` directly call this too.
+    pub fn log_delete(&mut self, path: &str) {
+        self.change_id += 1;
+        self.changes.push((self.change_id, path.to_owned()));
+    }
+
+    /// Register a book for the home listing.
+    pub fn add_book(
+        &mut self,
+        path: &str,
+        display_name: &str,
+        owner: &str,
+        privileges: &[&'static str],
+        read_only: bool,
+    ) {
+        self.books.insert(
+            path.to_owned(),
+            Book {
+                display_name: display_name.to_owned(),
+                owner: owner.to_owned(),
+                privileges: privileges.to_vec(),
+                read_only,
+            },
+        );
+    }
+
+    fn book_of(&self, path: &str) -> Option<&Book> {
+        self.books
+            .iter()
+            .find(|(book, _)| path.starts_with(book.as_str()))
+            .map(|(_, book)| book)
+    }
+
+    fn sync_token(&self) -> String {
+        format!("{SYNC_TOKEN_PREFIX}{:x}", self.change_id)
     }
 
     /// Store a card's properties directly, as if another client had
@@ -225,6 +353,17 @@ impl FakeStalwart {
             forbidden_prefix: None,
             canonical_encoding: false,
             multiget_decoded_hrefs: false,
+            principal: "/dav/pal/u/".to_owned(),
+            homes: vec!["/dav/card/u/".to_owned()],
+            assisted_discovery: true,
+            books: BTreeMap::new(),
+            changes: Vec::new(),
+            change_id: 0,
+            max_results: None,
+            invisible_prefix: None,
+            sync_reports_collection: true,
+            vanish_after_report: None,
+            requests: Vec::new(),
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -278,12 +417,44 @@ impl Respond for Responder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.state.lock().unwrap();
         let path = state.key(request.url.path());
+        state
+            .requests
+            .push((request.method.as_str().to_owned(), path.clone()));
         if state
             .forbidden_prefix
             .as_deref()
             .is_some_and(|prefix| path.starts_with(prefix))
         {
             return ResponseTemplate::new(403);
+        }
+        if matches!(request.method.as_str(), "PUT" | "DELETE")
+            && state.book_of(&path).is_some_and(|book| book.read_only)
+        {
+            return ResponseTemplate::new(403);
+        }
+        if state
+            .invisible_prefix
+            .as_deref()
+            .is_some_and(|prefix| path.starts_with(prefix))
+        {
+            let body = String::from_utf8_lossy(&request.body);
+            return match request.method.as_str() {
+                "REPORT" if body.contains("sync-collection") => {
+                    ResponseTemplate::new(207).set_body_raw(
+                        format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:sync-token>{}</d:sync-token></d:multistatus>"#,
+                            state.sync_token()
+                        ),
+                        "application/xml; charset=utf-8",
+                    )
+                }
+                "REPORT" => ResponseTemplate::new(207).set_body_raw(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>"#,
+                    "application/xml; charset=utf-8",
+                ),
+                "PROPFIND" | "GET" => ResponseTemplate::new(404),
+                _ => ResponseTemplate::new(403),
+            };
         }
         match request.method.as_str() {
             "PUT" => {
@@ -324,8 +495,64 @@ impl Respond for Responder {
                 }
                 state.cards.remove(&path);
                 state.ctag += 1;
+                state.log_delete(&path);
                 state.deletes.push(path);
                 ResponseTemplate::new(204)
+            }
+            "PROPFIND" if path == "/.well-known/carddav" => {
+                let xml = format!(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/.well-known/carddav</d:href><d:propstat><d:prop><d:current-user-principal><d:href>{}</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                    state.emit(&state.principal)
+                );
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
+            }
+            "PROPFIND" if path.trim_end_matches('/') == state.principal.trim_end_matches('/') => {
+                let mut xml = format!(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response><d:href>{}</d:href><d:propstat><d:prop><card:addressbook-home-set>"#,
+                    state.emit(&state.principal)
+                );
+                for home in &state.homes {
+                    let _ = write!(xml, "<d:href>{}</d:href>", state.emit(home));
+                }
+                xml.push_str("</card:addressbook-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>");
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
+            }
+            "PROPFIND"
+                if state
+                    .homes
+                    .iter()
+                    .any(|home| home.trim_end_matches('/') == path.trim_end_matches('/')) =>
+            {
+                let home = format!("{}/", path.trim_end_matches('/'));
+                let mut xml = format!(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/"><d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#,
+                    state.emit(&home)
+                );
+                let listed: Vec<(String, Book)> = state
+                    .books
+                    .iter()
+                    .filter(|(book_path, book)| {
+                        book_path.starts_with(&home)
+                            || (state.assisted_discovery && book.owner != state.principal)
+                    })
+                    .map(|(book_path, book)| (book_path.clone(), book.clone()))
+                    .collect();
+                for (book_path, book) in listed {
+                    let privileges = book.privileges.iter().fold(String::new(), |mut acc, p| {
+                        let _ = write!(acc, "<d:privilege><d:{p}/></d:privilege>");
+                        acc
+                    });
+                    let _ = write!(
+                        xml,
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><d:displayname>{}</d:displayname><cs:getctag>&quot;{}&quot;</cs:getctag><d:owner><d:href>{}</d:href></d:owner><d:current-user-privilege-set>{privileges}</d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        state.emit(&book_path),
+                        crate::carddav_client::escape_xml(&book.display_name),
+                        state.ctag,
+                        state.emit(&book.owner),
+                    );
+                }
+                xml.push_str("</d:multistatus>");
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
             }
             "PROPFIND" => {
                 let book = if path.ends_with('/') {
@@ -342,12 +569,19 @@ impl Respond for Responder {
                     state.emit(&book),
                     state.ctag
                 );
-                let members: Vec<(String, String)> = state
+                let mut members: Vec<(String, String)> = state
                     .cards
                     .iter()
                     .filter(|(card, _)| card.starts_with(&book))
                     .map(|(card, stored)| (card.clone(), stored.etag.clone()))
                     .collect();
+                let truncated = match state.max_results {
+                    Some(max) if members.len() > max => {
+                        members.truncate(max);
+                        true
+                    }
+                    _ => false,
+                };
                 if let Some(leak) = state.leak_href.clone() {
                     let _ = write!(
                         xml,
@@ -362,10 +596,116 @@ impl Respond for Responder {
                         crate::carddav_client::escape_xml(&etag)
                     );
                 }
+                if truncated {
+                    let _ = write!(
+                        xml,
+                        "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error></d:response>",
+                        state.emit(&book)
+                    );
+                }
                 xml.push_str("</d:multistatus>");
                 if let Some(gone) = state.vanish_after_propfind.take() {
                     state.cards.remove(&gone);
                     state.ctag += 1;
+                }
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
+            }
+            "REPORT" if String::from_utf8_lossy(&request.body).contains("sync-collection") => {
+                let body = String::from_utf8(request.body.clone()).unwrap();
+                let book = format!("{}/", path.trim_end_matches('/'));
+                // The token the request names; anything Stalwart cannot parse
+                // is an initial report, as on the real server.
+                let since: Option<u64> = body
+                    .split("<d:sync-token>")
+                    .nth(1)
+                    .and_then(|rest| rest.split("</d:sync-token>").next())
+                    .map(str::trim)
+                    .and_then(|token| token.strip_prefix(SYNC_TOKEN_PREFIX))
+                    .and_then(|hex| {
+                        u64::from_str_radix(hex.split(':').next().unwrap_or(""), 16).ok()
+                    });
+                // (href, Some(etag)) for a present member, (href, None) for a
+                // deleted one.
+                let mut entries: Vec<(String, Option<String>)> = since.map_or_else(
+                    || {
+                        state
+                            .cards
+                            .iter()
+                            .filter(|(card, _)| card.starts_with(&book))
+                            .map(|(card, stored)| (card.clone(), Some(stored.etag.clone())))
+                            .collect()
+                    },
+                    |since| {
+                        // Present members are the book's; deleted paths are
+                        // the whole account's, as Stalwart reports them.
+                        let mut latest: BTreeMap<String, Option<String>> = BTreeMap::new();
+                        for (id, changed) in &state.changes {
+                            if *id <= since {
+                                continue;
+                            }
+                            let present =
+                                state.cards.get(changed).map(|stored| stored.etag.clone());
+                            if present.is_some() && !changed.starts_with(&book) {
+                                continue;
+                            }
+                            latest.insert(changed.clone(), present);
+                        }
+                        latest.into_iter().collect()
+                    },
+                );
+                let mut token = state.sync_token();
+                let mut truncated = false;
+                if let Some(max) = state.max_results
+                    && entries.len() > max
+                {
+                    entries.truncate(max);
+                    truncated = true;
+                    if let Some(since) = since {
+                        token = format!("{SYNC_TOKEN_PREFIX}{since:x}:1");
+                    }
+                }
+                let mut xml = String::from(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">"#,
+                );
+                if state.sync_reports_collection {
+                    let _ = write!(
+                        xml,
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><d:getetag>&quot;{}&quot;</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        state.emit(&book),
+                        state.ctag
+                    );
+                }
+                for (href, etag) in entries {
+                    match etag {
+                        Some(etag) => {
+                            let _ = write!(
+                                xml,
+                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                                state.emit(&href),
+                                crate::carddav_client::escape_xml(&etag)
+                            );
+                        }
+                        None => {
+                            let _ = write!(
+                                xml,
+                                "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",
+                                state.emit(&href)
+                            );
+                        }
+                    }
+                }
+                if truncated {
+                    let _ = write!(
+                        xml,
+                        "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error><d:responsedescription>The number of matches exceeds the limit</d:responsedescription></d:response>",
+                        state.emit(&book)
+                    );
+                }
+                let _ = write!(xml, "<d:sync-token>{token}</d:sync-token></d:multistatus>");
+                if let Some(gone) = state.vanish_after_report.take() {
+                    state.cards.remove(&gone);
+                    state.ctag += 1;
+                    state.log_delete(&gone);
                 }
                 ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
             }

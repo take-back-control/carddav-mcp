@@ -113,7 +113,7 @@ pub async fn create(
                 )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
-                        "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself."
+                        "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself, or, on a shared address book without `write`, ask its owner to."
                     ),
                     Some(json!({ "href": href, "etag": written.etag })),
                 )),
@@ -1166,5 +1166,60 @@ mod tests {
             error.message
         );
         assert!(fake.with(|state| state.puts.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn writes_to_a_read_only_share_are_refused_by_the_server_and_change_nothing() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let book = "/dav/card/o/board/";
+        fake.with(|state| {
+            state.add_book(
+                book,
+                "Board",
+                "/dav/pal/o/",
+                crate::fake_stalwart::READ_PRIVILEGES,
+                true,
+            );
+            state.seed(
+                &format!("{book}a.vcf"),
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:Board Member\r\nEND:VCARD\r\n",
+            );
+        });
+        let client = fake.client();
+        let before = fake.with(|state| state.cards.clone());
+        let etag_before = before[&format!("{book}a.vcf")].etag.clone();
+
+        let fields: ContactPatch = serde_json::from_str(r#"{"full_name": "New Member"}"#).unwrap();
+        let error = create(&client, TOKEN, book, &fields, now())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("403"), "{}", error.message);
+        assert!(error.message.contains("rights"), "{}", error.message);
+        assert_ne!(error.code.0, crate::audit::AUTH_EXPIRED_CODE);
+
+        let patch: ContactPatch = serde_json::from_str(r#"{"full_name": "Renamed"}"#).unwrap();
+        let error = update(&client, TOKEN, &format!("{book}a.vcf"), None, &patch, now())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("403"), "{}", error.message);
+
+        let error = client
+            .delete_contact(TOKEN, &format!("{book}a.vcf"), Some(&etag_before))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CardDavError::Forbidden), "{error:?}");
+
+        // Reads on the same share still work, and nothing changed.
+        let read = client
+            .get_contact(TOKEN, &format!("{book}a.vcf"), None)
+            .await
+            .unwrap();
+        assert_eq!(read.etag.as_deref(), Some(etag_before.as_str()));
+        fake.with(|state| {
+            assert!(state.puts.is_empty(), "no PUT was recorded");
+            assert!(state.deletes.is_empty(), "no DELETE was recorded");
+            assert_eq!(state.cards.len(), before.len());
+            assert_eq!(state.cards[&format!("{book}a.vcf")].etag, etag_before);
+        });
     }
 }
