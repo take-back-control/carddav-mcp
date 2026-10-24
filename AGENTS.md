@@ -31,8 +31,10 @@ CARDDAV_MCP_DCR_CLIENT_ID=<your-dcr-client-id>
 ## Scope
 
 - `whoami`
-- list address books
+- list address books, the caller's own and the ones shared with them, with
+  owner and rights (read side only; no tool grants or revokes a share)
 - list/search contacts
+- incremental sync of one address book (`sync_contacts`)
 - upcoming birthdays
 - create / update / delete contacts
 
@@ -44,8 +46,12 @@ asked for 4.0; update patches the stored card in the version its data is in.
 `contact_write.rs` is the write flow: read, patch, PUT, read back in the
 version written, undo when the readback disagrees. `contact_page.rs` is the
 read side: an href-ordered page cut from a `PROPFIND` listing and fetched
-with `addressbook-multiget`, and one card by href. `fake_stalwart.rs` (tests
-only) is the server stand-in both flows are tested against; its fidelity
+with `addressbook-multiget`, and one card by href. `contact_sync.rs` is
+incremental sync: one RFC 6578 `sync-collection` report per pass, paged here
+in href order, the next pass anchored to the pass's first report; its module
+doc holds the no-loss argument and `docs/sharing-and-sync.md` the operator
+view, including the permission boundaries. `fake_stalwart.rs` (tests
+only) is the server stand-in every flow is tested against; its fidelity
 limits are stated in its module doc and each is a place a defect can hide.
 
 Keep the HTTP/OAuth/session/Dockerfile/CI identical in shape; only the backend
@@ -444,3 +450,64 @@ cargo test --all-features --locked
   account's book, a share without rights). Mapping both to "reconnect" made
   `get_contact` on a colleague's href tell the user their session expired
   and threw away a valid token's cached validation. Only 401 evicts.
+- **An old mount can learn a new tool and still hold the old schema of an
+  existing one.** Measured 2026-10-24 on the v0.3.0 rollout: this harness
+  added `get_contact` to a mount that predated the release and kept the
+  pre-release `list_contacts` definition (no `cursor`) beside it, while the
+  server accepted `cursor` and answered in the new shape. A client that
+  initialised after the rollout advertised `cursor`. So "the new tool is
+  there" is not "the schema is current": take advertisement evidence from a
+  freshly initialised client, and treat a stale field as a client cache, not
+  a server defect, once the server accepts the parameter.
+- **Never send `limit` on a Stalwart `sync-collection`.** Read from
+  `crates/dav/src/common/propfind.rs` at `aa47d8e` (2026-10-18): a limited
+  report is paged by `offset = limit * seq` over the changed document ids in
+  id order, a set that moves under concurrent edits, and a pass that ends
+  unlimited is stamped with `resources.sync_token()`, the state of its *last*
+  page. A card with a low document id changed between pages lands before the
+  offset, is never delivered, and the final token excludes it: lost. The
+  same limit on an *initial* report returns a truncated list under a token
+  for the whole book. `contact_sync` therefore asks for the whole report
+  (etags only, so it stays small), pages it client-side, and anchors the next
+  pass to the token of the pass's *first* report, accepting a possible second
+  delivery of a card edited mid-pass over any possibility of losing one.
+- **Stalwart answers an unknown sync token with an initial report, not a
+  refusal.** `DavQuery::changes` maps a token `Urn::parse` cannot read to
+  `SyncType::Initial`; the `DAV:valid-sync-token` condition is never emitted.
+  A caller who passes garbage receives every card as "changed" and no
+  tombstones, which looks like a successful delta. The wrapper refuses a
+  token it did not issue, for another book, or whose embedded server tokens
+  are not shaped like Stalwart's, before any request is made; shape-valid but
+  unknown server tokens still reach the server and are answered as initial
+  (pinned by a test, documented, not fixable from here).
+- **A deleted member in a sync report is `<response><href/><status>404` with
+  no `propstat`.** A parser keyed on `propstat` drops every tombstone and the
+  mirror never deletes anything, with every page reading as success. The
+  response-level `status` is parsed separately from a `propstat` status, and
+  a 507 at that level with `number-of-matches-within-limits` means "start
+  over", never "next page".
+- **`AddItems` has no spelling in `current-user-privilege-set`.** Stalwart's
+  `current_user_privilege_set` (`crates/dav/src/common/acl.rs`) renders
+  `Read`/`ReadItems` as `read`, `ModifyItems` as `write-content`,
+  `Delete`/`RemoveItems` as `write`, `Modify` as `write-properties`, and
+  `AddItems` as nothing. So "may create" is not readable from the listing;
+  `write-content` is the proxy (a `DAV:write-content` grant stores
+  `AddItems` with it), `write` is "may delete", a member of the owning account
+  shows `all`, and a `DAV:read` grant shows `read` plus
+  `read-current-user-privilege-set`. The classification in `Rights::classify`
+  follows those spellings and is pinned against them.
+- **No share-management tool here, on purpose.** This server acts as whoever
+  presented the bearer; a `share_collection` tool would let any agent holding
+  the owner's session widen access to the owner's contacts. The unmerged
+  `feat/delegate-sharing` branch (PR #33) carried both that tool and the read
+  side; only the read side (owner, rights, every home set) is in. Grants and
+  revocations are owner-run outside this server, and a live proof of sharing
+  needs an operator to provision them.
+- **Stalwart does not purge the DAV change log by default**, so an old sync
+  token is still served in full: `max-changes-history` is an email
+  data-retention setting (`crates/common/src/config/mailstore/email.rs`,
+  consumed in `crates/email/src/message/delete.rs`). Were the log ever
+  purged, a token older than the purge would be served *partially* with no
+  signal, since there is no `valid-sync-token` refusal; the only defence
+  would be an age limit on the wrapper's token, which is deliberately absent
+  today and would have to be added together with the retention setting.

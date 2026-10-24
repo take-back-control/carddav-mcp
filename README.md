@@ -10,9 +10,10 @@ The public MCP endpoint is `https://your-host.example/mcp`.
 ## Tools
 
 - `whoami`
-- `list_address_books`
+- `list_address_books` (the caller's own and the ones shared with them, with `rights`)
 - `list_contacts` (one page at a time, `cursor` for the next)
 - `get_contact`
+- `sync_contacts` (what changed since a `sync_token`: additions, updates, deletions)
 - `search_contacts`
 - `upcoming_birthdays`
 - `create_contact`
@@ -44,6 +45,29 @@ is explicit and refuses, rather than drops, properties the target cannot hold.
 `missing` for members listed but not returned; the cursor is bound to the
 address book and reports when the book changed under it. `get_contact` fetches one card by href with its `ETag`, in the server's
 default vCard rendering or the `version` asked for.
+
+`list_address_books` also returns address books other accounts shared with
+the caller, each with its `owner`, `shared: true` and `rights` (`owner`,
+`read-write`, `read`, `custom`, `none`) read from the server's
+`current-user-privilege-set`. Contact tools take those hrefs like any other;
+Stalwart's ACL decides what each permits, and a write the share does not
+allow is refused with a 403 that names the rights field, with nothing changed.
+This server has no tool that grants or revokes shares, on purpose: it acts as
+whoever presented the bearer, and an agent holding the owner's session must
+not be able to widen access to the owner's contacts. Owners share from their
+own DAV client (see
+[docs/sharing-and-sync.md](docs/sharing-and-sync.md)).
+
+`sync_contacts` reports what changed in one address book since a
+`sync_token`: cards added or changed, with bodies and `ETag`s, and the hrefs
+of cards deleted, up to `limit` entries per call with `complete` when the
+pass has reported everything. Without a token it reports every card (the
+initial sync). The token is opaque and bound to the book; one this server did
+not issue, or for another book, is refused with instructions to start over.
+A client that applies each page by href never loses a change; a card that
+changes while a multi-page sync runs may be reported again next time. The
+server side is RFC 6578 `sync-collection`, paged here rather than with the
+server's `limit`, for the reasons in the same document.
 
 Stalwart stores a card's properties, not its bytes, and renders the vCard
 version each reader asks for, 3.0 for readers that do not ask. A write is

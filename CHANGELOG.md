@@ -2,6 +2,53 @@
 
 This project follows semantic versioning.
 
+## [0.4.0] - 2026-10-24
+
+### Added
+
+- Shared address books. `list_address_books` returns the books other accounts
+  shared with the caller beside their own, each with `owner` (the owning
+  principal), `shared`, `rights` (`owner`, `read-write`, `read`, `custom`,
+  `none`, classified from the server's `current-user-privilege-set`) and the
+  raw `privileges`; own books sort first. Every `addressbook-home-set` href is
+  read, so discovery also works when Stalwart's assisted discovery is off and
+  it advertises one home per reachable account. Contact tools take a shared
+  book's hrefs unchanged: the server's ACL decides, a write it does not permit
+  is refused with a 403 that names the `rights` field, and nothing changes.
+  There is no tool that grants or revokes shares, on purpose (see
+  `docs/sharing-and-sync.md`).
+- `sync_contacts(addressbook_href, sync_token, limit, version)`: incremental
+  sync of one address book over RFC 6578 `sync-collection`. Without a token
+  it reports every card (the initial sync); with one it reports the cards
+  added or changed since (with bodies and `ETag`s) and the hrefs deleted,
+  up to `limit` (max 100) entries per call, `complete` when the pass has
+  reported everything, `changes` for the pass's size and `initial` for the
+  kind of pass. The token is opaque, bound to the address book and refused
+  before any request when this server did not issue it or issued it for
+  another book, with instructions to start over; a report the server
+  truncates (`number-of-matches-within-limits`) is refused the same way
+  rather than paged. Pages are cut here from one report per pass and the
+  next pass starts from the token of the pass's first report, so a change
+  made during a multi-page pass is never lost; it may be delivered twice,
+  which a client applying by href absorbs. Stalwart's own `limit` paging is
+  not used: it pages by position in a set that moves under concurrent edits
+  and stamps a limited pass with its last page's state.
+
+### Fixed
+
+- Discovery concatenated every `addressbook-home-set` href into one string,
+  so an account with more than one home (assisted discovery off, a share
+  reachable) could not be discovered. Each href is now kept separately.
+- Two tool-schema descriptions were wrong: `version` on create and update
+  said "omit to keep the stored one" where a create without it writes 3.0,
+  and `given_name` was described as the family-name component.
+
+### Changed
+
+- The error for a 403 from Stalwart now says that the address book is not
+  shared with the caller or the share does not permit the operation, and
+  points at `rights` in `list_address_books`.
+
 ## [0.3.0] - 2026-10-24
 
 ### Added

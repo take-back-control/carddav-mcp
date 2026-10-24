@@ -10,6 +10,7 @@ mod birthday;
 mod carddav_client;
 mod config;
 mod contact_page;
+mod contact_sync;
 mod contact_write;
 mod last_used;
 mod logto_oidc;
