@@ -12,6 +12,8 @@ on:
     - cron: "17 3 * * 1"
   workflow_dispatch:
 
+# Forgejo 16 ignores this block and hands every non-fork run a token with
+# write access; it is kept to state what the job needs.
 permissions:
   contents: read
   issues: write
@@ -42,7 +44,7 @@ jobs:
         run: |
           set -o pipefail
           [ -x ~/.cargo/bin/cargo-audit ] || cargo install --locked cargo-audit
-          cargo audit 2>&1 | tee /tmp/audit.txt
+          cargo audit --color never 2>&1 | tee /tmp/audit.txt
       - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1
         id: deny
         with: { command: check advisories }
@@ -55,26 +57,30 @@ jobs:
         run: |
           set -euo pipefail
           BODY_FILE=/tmp/body.md
+          # A four-backtick fence survives a three-backtick sequence in the
+          # audit text; the text is third-party and only ever quoted.
           {
             echo "The weekly advisory check failed on \`main\` at \`${GITHUB_SHA}\`: ${RUN_URL}"
             echo
-            echo '```'
+            echo '````'
             tail -c 6000 /tmp/audit.txt 2>/dev/null || echo "(cargo audit produced no output; see the run)"
-            echo '```'
+            echo '````'
             echo
-            echo "Fix: \`cargo update\` (the resolver respects \`rust-version\`), rerun \`cargo audit\` and \`cargo deny check\`, release."
+            echo "Fix: \`cargo update\` (the resolver prefers rust-version-compatible releases), rerun \`cargo audit\` and \`cargo deny check\`, release."
           } > "$BODY_FILE"
-          PAYLOAD_BODY=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' "$BODY_FILE")
-          EXISTING=$(curl -sS -H "Authorization: token ${TOKEN}" \
-            "${API}/issues?state=open&type=issues&limit=50" \
-            | python3 -c 'import json,sys,os; t=os.environ["ISSUE_TITLE"]; m=[i["number"] for i in json.load(sys.stdin) if i["title"]==t]; print(m[0] if m else "")')
+          PAYLOAD_BODY=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1], errors="replace").read()))' "$BODY_FILE")
+          # Exact title match over the open issues; --fail-with-body makes a
+          # refused API call fail the step instead of printing a status.
+          EXISTING=$(curl -sS --fail-with-body -H "Authorization: token ${TOKEN}" \
+            "${API}/issues?state=open&type=issues&limit=50&q=Scheduled%20advisory%20check" \
+            | python3 -c 'import json,sys,os; t=os.environ["ISSUE_TITLE"]; d=json.load(sys.stdin); m=[i["number"] for i in d if i["title"]==t] if isinstance(d, list) else []; print(m[0] if m else "")')
           if [ -n "$EXISTING" ]; then
-            curl -sS -o /dev/null -w "comment on #${EXISTING}: %{http_code}\n" \
+            curl -sS --fail-with-body -o /dev/null -w "comment on #${EXISTING}: %{http_code}\n" \
               -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
               -X POST "${API}/issues/${EXISTING}/comments" \
               -d "{\"body\": ${PAYLOAD_BODY}}"
           else
-            curl -sS -o /dev/null -w "new issue: %{http_code}\n" \
+            curl -sS --fail-with-body -o /dev/null -w "new issue: %{http_code}\n" \
               -H "Authorization: token ${TOKEN}" -H "Content-Type: application/json" \
               -X POST "${API}/issues" \
               -d "{\"title\": \"${ISSUE_TITLE}\", \"body\": ${PAYLOAD_BODY}}"

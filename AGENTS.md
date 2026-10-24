@@ -390,13 +390,19 @@ cargo test --all-features --locked
 - **A green `cargo audit` is a statement about one day.** The 0.2.1 lockfile
   passed audit and deny on 2026-10-10 and reported eleven RustSec advisories
   on 2026-10-24 (rustls, rustls-webpki, webpki-roots, quinn-proto, plus a
-  Tokio unsoundness warning), all published in between, with the live image
-  carrying them the whole time because `CI` only runs on pushes and pull
-  requests. `.forgejo/workflows/advisories.yml` runs both gates weekly on
-  `main` and files an issue on failure; a red run there is the signal, not
-  the next PR's CI. The fix is `cargo update`: the resolver is MSRV-aware
-  ("Locking N packages to latest Rust 1.93 compatible versions"), so it
-  never pulls a crate the pinned `rust-version` cannot build.
+  Tokio unsoundness warning). All twelve entries entered the RustSec database
+  between 2026-10-12 and 2026-10-23 (the quinn-proto ones carry upstream
+  `Date:` fields from August and September, which `cargo audit` prints and
+  which do not mean CI missed them), and the live image carried them the
+  whole time because `CI` only runs on pushes and pull requests.
+  `.forgejo/workflows/advisories.yml` runs both gates weekly on `main` and
+  files an issue on failure; a red run there is the signal, not the next
+  PR's CI. The fix is `cargo update`: the resolver prefers releases whose
+  declared `rust-version` fits the pinned 1.93 ("Locking N packages to
+  latest Rust 1.93 compatible versions") and falls back to a newer one when
+  no compatible release exists, so the proof that the lock still builds on
+  1.93 is the `rust:1.93-bookworm` builder in the `docker` job, not the
+  resolver's message.
 - **Check the Debian tracker before extending a `.trivyignore` date.** The
   entry for CVE-2026-14456 said "reassess by 2026-09-30"; on 2026-10-24
   https://security-tracker.debian.org/tracker/CVE-2026-14456 listed bookworm
@@ -404,4 +410,12 @@ cargo test --all-features --locked
   report it and the entry only documented a fear. CVE-2026-84782 is the
   opposite: bookworm vulnerable, fixed only in trixie, so its entry stays
   with the unreachability argument and a date. An ignore entry is a claim
-  about a package status; the tracker is where that status lives.
+  about a package status; the tracker is where that status lives. Write the
+  review date as Trivy's `exp:YYYY-MM-DD` suffix, which makes the finding
+  return after the date, rather than as a comment that nothing enforces: the
+  2026-09-30 date slipped 24 days without a single red run. And name the
+  package version the pinned image actually carries (read
+  `/var/lib/dpkg/status.d/<pkg>` from the digest), not the tracker's
+  current version: on 2026-10-24 the refreshed distroless digest still
+  shipped libssl3 3.0.20-1~deb12u2 while the tracker's bookworm-security
+  line said 3.0.22-1~deb12u1.
