@@ -15,7 +15,11 @@ This project follows semantic versioning.
   enumeration began (on Stalwart the `ctag` is per account, so a sibling
   book's edit is reported too). `missing` counts members of the page the
   server listed but returned no body for. A card that exists throughout is
-  returned exactly once; a card added behind the cursor is not revisited. Before, the tool fetched every
+  returned exactly once; a card added behind the cursor is not revisited.
+  Hrefs are compared percent-decoded, so a book typed with `@` is the book
+  the server names with `%40`; a listing whose members all fall outside the
+  named book is refused instead of answered as empty.
+  Before, the tool fetched every
   card's body and returned the first `limit`, so a book of 366 could never be
   enumerated past 100.
 - `get_contact(contact_href, version)`: one card by href with its `ETag`,

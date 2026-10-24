@@ -40,9 +40,9 @@ unknown year. Any other property can be written by name through
 is explicit and refuses, rather than drops, properties the target cannot hold.
 
 `list_contacts` returns up to 100 cards per call in href order with a
-`next_cursor` for the following page and `complete` when none follows; the
-cursor is bound to the address book and reports when the book changed under
-it. `get_contact` fetches one card by href with its `ETag`, in the server's
+`next_cursor` for the following page, `complete` when none follows and
+`missing` for members listed but not returned; the cursor is bound to the
+address book and reports when the book changed under it. `get_contact` fetches one card by href with its `ETag`, in the server's
 default vCard rendering or the `version` asked for.
 
 Stalwart stores a card's properties, not its bytes, and renders the vCard

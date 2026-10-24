@@ -553,6 +553,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_book_href_spelled_with_a_decoded_at_sign_is_the_same_book() {
+        // Stalwart decodes the account segment on input and re-encodes it as
+        // `%40` on output. A caller who types `@` must get the book, the
+        // same cursor and the same cards, not an empty "complete" answer.
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| state.canonical_encoding = true);
+        let typed = "/dav/card/u@x.test/default/";
+        let encoded = "/dav/card/u%40x.test/default/";
+        seed(&fake, typed, 0..3);
+        let client = fake.client();
+        let from_typed = list_page(&client, TOKEN, typed, None, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(from_typed.total, 3);
+        assert_eq!(from_typed.contacts.len(), 3, "{from_typed:?}");
+        assert_eq!(from_typed.missing, 0);
+        assert!(
+            from_typed
+                .contacts
+                .iter()
+                .all(|c| c.href.starts_with(encoded))
+        );
+        let from_encoded = list_page(&client, TOKEN, encoded, None, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(from_encoded.contacts.len(), 2);
+        let cursor = from_encoded.next_cursor.unwrap();
+        let rest = list_page(&client, TOKEN, typed, Some(&cursor), 2, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            rest.contacts.len(),
+            1,
+            "a cursor is good for either spelling"
+        );
+        assert!(rest.next_cursor.is_none());
+        let card = fetch(
+            &client,
+            TOKEN,
+            &format!("{typed}fixture-page-001.vcf"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(card.vcard.contains("FN:Fixture Page 001"));
+    }
+
+    #[tokio::test]
+    async fn a_listing_whose_members_all_lie_outside_the_book_is_refused_not_empty() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, OTHER_BOOK, 0..1);
+        fake.with(|state| state.leak_href = Some(format!("{OTHER_BOOK}fixture-page-000.vcf")));
+        let client = fake.client();
+        let error = list_page(&client, TOKEN, BOOK, None, 10, None)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("outside"), "{}", error.message);
+        // A genuinely empty book is still an empty, complete page.
+        fake.with(|state| state.leak_href = None);
+        let empty = list_page(&client, TOKEN, BOOK, None, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(empty.total, 0);
+        assert!(empty.next_cursor.is_none());
+    }
+
+    #[tokio::test]
     async fn a_member_that_vanishes_between_listing_and_fetch_is_counted_missing() {
         let fake = FakeStalwart::start(Version::V3, true).await;
         seed(&fake, BOOK, 0..5);

@@ -74,6 +74,9 @@ pub struct State {
     /// Paths under this prefix answer 403 to every method: another
     /// account's book, or a share without rights.
     pub forbidden_prefix: Option<String>,
+    /// Spell every href the server emits with `%40` for `@`, and accept
+    /// either spelling on input, as Stalwart does for the account segment.
+    pub canonical_encoding: bool,
     next_etag: u64,
 }
 
@@ -129,6 +132,24 @@ impl State {
             }
             .serialize(),
         )
+    }
+
+    /// An href as this server writes it.
+    fn emit(&self, href: &str) -> String {
+        if self.canonical_encoding {
+            href.replace('@', "%40")
+        } else {
+            href.to_owned()
+        }
+    }
+
+    /// An href as this server stores it.
+    fn key(&self, href: &str) -> String {
+        if self.canonical_encoding {
+            href.replace("%40", "@")
+        } else {
+            href.to_owned()
+        }
     }
 
     fn store(&mut self, path: &str, mut properties: Vec<crate::vcard::Property>) -> String {
@@ -197,6 +218,7 @@ impl FakeStalwart {
             leak_href: None,
             vanish_after_propfind: None,
             forbidden_prefix: None,
+            canonical_encoding: false,
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -249,7 +271,7 @@ impl Respond for Responder {
     #[allow(clippy::significant_drop_tightening)]
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.state.lock().unwrap();
-        let path = request.url.path().to_owned();
+        let path = state.key(request.url.path());
         if state
             .forbidden_prefix
             .as_deref()
@@ -310,7 +332,8 @@ impl Respond for Responder {
                 );
                 let _ = write!(
                     xml,
-                    "<d:response><d:href>{book}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><cs:getctag>&quot;{}&quot;</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><cs:getctag>&quot;{}&quot;</cs:getctag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                    state.emit(&book),
                     state.ctag
                 );
                 let members: Vec<(String, String)> = state
@@ -328,7 +351,8 @@ impl Respond for Responder {
                 for (card_path, etag) in members {
                     let _ = write!(
                         xml,
-                        "<d:response><d:href>{card_path}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        state.emit(&card_path),
                         crate::carddav_client::escape_xml(&etag)
                     );
                 }
@@ -351,7 +375,7 @@ impl Respond for Responder {
                     .split("<d:href>")
                     .skip(1)
                     .filter_map(|rest| rest.split("</d:href>").next())
-                    .map(|href| href.replace("&amp;", "&"))
+                    .map(|href| state.key(&href.replace("&amp;", "&")))
                     .collect();
                 let mut xml = String::from(
                     r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">"#,
@@ -362,7 +386,7 @@ impl Respond for Responder {
                             let _ = write!(
                                 xml,
                                 "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag><card:address-data>{}</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
-                                crate::carddav_client::escape_xml(&href),
+                                crate::carddav_client::escape_xml(&state.emit(&href)),
                                 crate::carddav_client::escape_xml(&state.cards[&href].etag),
                                 crate::carddav_client::escape_xml(&rendered)
                                     .replace("\r\n", "&#13;&#10;")
@@ -372,7 +396,7 @@ impl Respond for Responder {
                             let _ = write!(
                                 xml,
                                 "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>",
-                                crate::carddav_client::escape_xml(&href)
+                                crate::carddav_client::escape_xml(&state.emit(&href))
                             );
                         }
                     }
@@ -403,7 +427,8 @@ impl Respond for Responder {
                     let rendered = state.render(&card_path, version).unwrap();
                     let _ = write!(
                         xml,
-                        "<d:response><d:href>{card_path}</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag><card:address-data>{}</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag><card:address-data>{}</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        state.emit(&card_path),
                         crate::carddav_client::escape_xml(&state.cards[&card_path].etag),
                         // Stalwart writes the line ends as character
                         // references, so the CRLF survives XML parsing.

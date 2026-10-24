@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use futures::StreamExt as _;
+use percent_encoding::percent_decode_str;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use reqwest::header::{
@@ -342,27 +343,45 @@ impl CardDavClient {
         let response = self
             .propfind(token, book_url.clone(), "1", LIST_REFS_BODY)
             .await?;
-        let book_path = normalize_href(book_url.path());
+        // Paths are compared decoded: the server re-encodes the account
+        // segment (`julian%40…`) on output whatever spelling the request used,
+        // and a caller may well type `@`.
+        let book_path = normalize_href(&decoded_path(&book_url));
         let mut ctag = None;
         let mut members = Vec::new();
+        let mut outside = 0usize;
         for item in parse_multistatus(&response.body)? {
             let Some(href) = item.href else { continue };
             let Ok(url) = self.resolve_href(&href) else {
+                outside += 1;
                 continue;
             };
-            if normalize_href(url.path()) == book_path {
+            let path = decoded_path(&url);
+            if normalize_href(&path) == book_path {
                 if let Some(found) = item.ctag.filter(|ctag| !ctag.is_empty()) {
                     ctag = Some(found);
                 }
                 continue;
             }
-            if item.is_collection || !url.path().starts_with(&format!("{book_path}/")) {
+            if item.is_collection {
+                continue;
+            }
+            if !path.starts_with(&format!("{book_path}/")) {
+                outside += 1;
                 continue;
             }
             members.push(ContactRef {
                 href,
                 etag: item.etag.filter(|etag| !etag.is_empty()),
             });
+        }
+        // A listing that named members and none of them under this book is
+        // not an empty book; it is a book the request did not name the way
+        // the server does. Say so rather than answer "complete, nothing".
+        if members.is_empty() && outside > 0 {
+            return Err(CardDavError::InvalidData(format!(
+                "the server listed {outside} member(s) outside {addressbook_href}; the href does not name the book the server answered for"
+            )));
         }
         Ok(BookListing { ctag, members })
     }
@@ -371,7 +390,7 @@ impl CardDavClient {
     /// form two hrefs for the same resource are compared in, whatever spelling
     /// (relative, absolute, trailing slash) the caller or the server used.
     pub fn href_path(&self, href: &str) -> Result<String, CardDavError> {
-        Ok(normalize_href(self.resolve_href(href)?.path()))
+        Ok(normalize_href(&decoded_path(&self.resolve_href(href)?)))
     }
 
     /// Fetch the named members of an address book in one `REPORT`, rendered
@@ -973,6 +992,14 @@ fn hash_token(token: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
     hasher.finalize().into()
+}
+
+/// The percent-decoded path of a resolved href, so `%40` and `@` compare
+/// equal.
+fn decoded_path(url: &Url) -> String {
+    percent_decode_str(url.path())
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 fn normalize_href(href: &str) -> String {
