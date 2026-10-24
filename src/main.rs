@@ -9,6 +9,7 @@ mod auth;
 mod birthday;
 mod carddav_client;
 mod config;
+mod contact_page;
 mod contact_write;
 mod last_used;
 mod logto_oidc;
@@ -22,6 +23,9 @@ mod session;
 mod telemetry;
 mod token_introspect;
 mod vcard;
+
+#[cfg(test)]
+mod fake_stalwart;
 
 use std::sync::Arc;
 

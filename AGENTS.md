@@ -42,7 +42,11 @@ only maps tool input to it. `docs/vcard-inventory.md` is the field-by-field
 account and changes with `src/vcard/registry.rs`. Create writes 3.0 unless
 asked for 4.0; update patches the stored card in the version its data is in.
 `contact_write.rs` is the write flow: read, patch, PUT, read back in the
-version written, undo when the readback disagrees.
+version written, undo when the readback disagrees. `contact_page.rs` is the
+read side: an href-ordered page cut from a `PROPFIND` listing and fetched
+with `addressbook-multiget`, and one card by href. `fake_stalwart.rs` (tests
+only) is the server stand-in both flows are tested against; its fidelity
+limits are stated in its module doc and each is a place a defect can hide.
 
 Keep the HTTP/OAuth/session/Dockerfile/CI identical in shape; only the backend
 client + tool list change. Self-contained repo (no third shared-crate repo).
@@ -419,3 +423,17 @@ cargo test --all-features --locked
   current version: on 2026-10-24 the refreshed distroless digest still
   shipped libssl3 3.0.20-1~deb12u2 while the tracker's bookworm-security
   line said 3.0.22-1~deb12u1.
+- **`CardDAV` has no server-side paging, so a "list" that works on 25 cards
+  is a design that fails on 101.** `addressbook-query` returns every match;
+  `list_contacts` fetched every card's body (366 of them, photos included) to
+  show the first 25 and could never reach the 101st. The shape that scales is
+  listing first (`PROPFIND Depth: 1` with `getetag` only, a few bytes per
+  card), cutting the page from the sorted hrefs, then `addressbook-multiget`
+  for just those bodies. The cursor is the last href, not an index: an index
+  shifts when a card is deleted ahead of it and repeats or skips.
+- **A cursor that does not name its book is a cross-book read.** The same
+  href-after-cursor logic applied to another address book returns that book's
+  cards past an unrelated position and reports it as a continuation. The
+  cursor carries the book and the page refuses a mismatch before any fetch;
+  members the server lists outside the book are dropped at the client, since
+  the server, not the request, decides what a `PROPFIND` returns.

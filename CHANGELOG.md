@@ -2,6 +2,30 @@
 
 This project follows semantic versioning.
 
+## [0.3.0] - 2026-10-24
+
+### Added
+
+- `list_contacts` pages: up to `limit` (max 100) cards per call in href order,
+  `next_cursor` for the following page, `complete`, `total` and the book's
+  `ctag`. The cursor is opaque, bound to the address book it was issued for
+  (another book refuses it) and carries the `ctag` of its page, so
+  `changed_since_cursor` says when cards were added or removed during the
+  enumeration. A card that exists throughout is returned exactly once; a card
+  added behind the cursor is not revisited. Before, the tool fetched every
+  card's body and returned the first `limit`, so a book of 366 could never be
+  enumerated past 100.
+- `get_contact(contact_href, version)`: one card by href with its `ETag`,
+  rendered as the server does by default or in the requested version. Hrefs
+  off this server's DAV origin are refused; the server's permissions decide
+  the rest.
+
+### Changed
+
+- `list_contacts` lists hrefs and `ETag`s with one `PROPFIND` and fetches only
+  the page's bodies with `addressbook-multiget`, in the `version` requested.
+  Members the server reports outside the named book are dropped.
+
 ## [0.2.2] - 2026-10-24
 
 ### Security

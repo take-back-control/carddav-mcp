@@ -1,6 +1,6 @@
 [package]
 name = "carddav-mcp"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Remote MCP server exposing Stalwart CardDAV address books over streamable HTTP"

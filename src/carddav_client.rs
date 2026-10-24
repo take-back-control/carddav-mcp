@@ -56,6 +56,30 @@ fn address_data_element(version: Option<Version>) -> String {
     )
 }
 
+const LIST_REFS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">
+  <d:prop><d:resourcetype/><d:getetag/><cs:getctag/></d:prop>
+</d:propfind>"#;
+
+/// RFC 6352 §8.7 `addressbook-multiget`: the named members, each rendered in
+/// `version` when one is given.
+fn multiget_body(hrefs: &[String], version: Option<Version>) -> String {
+    let mut body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<card:addressbook-multiget xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:prop><d:getetag/>{}</d:prop>
+"#,
+        address_data_element(version)
+    );
+    for href in hrefs {
+        body.push_str("  <d:href>");
+        body.push_str(&escape_xml(href));
+        body.push_str("</d:href>\n");
+    }
+    body.push_str("</card:addressbook-multiget>");
+    body
+}
+
 fn list_contacts_body(version: Option<Version>) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -99,6 +123,22 @@ pub struct DavAddressBook {
     pub href: String,
     pub display_name: String,
     pub ctag: Option<String>,
+}
+
+/// One member of an address book as the listing reports it: its href and
+/// `ETag`, no body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactRef {
+    pub href: String,
+    pub etag: Option<String>,
+}
+
+/// An address book's members at one moment, with the book's `getctag` so a
+/// later page can tell whether the book changed in between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookListing {
+    pub ctag: Option<String>,
+    pub members: Vec<ContactRef>,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +322,64 @@ impl CardDavClient {
         version: Option<Version>,
     ) -> Result<Vec<DavContact>, CardDavError> {
         self.query_contacts(token, addressbook_href, &list_contacts_body(version))
+            .await
+    }
+
+    /// The hrefs and `ETag`s of every card in an address book, plus the
+    /// book's `getctag`, from one `PROPFIND` with `Depth: 1`. No card bodies
+    /// travel, so this is cheap enough to repeat per page. A member the
+    /// server reports outside the book, or off this origin, is dropped: a
+    /// page is scoped to the book the caller named.
+    pub async fn list_contact_refs(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+    ) -> Result<BookListing, CardDavError> {
+        let book_url = self.resolve_href(addressbook_href)?;
+        let response = self
+            .propfind(token, book_url.clone(), "1", LIST_REFS_BODY)
+            .await?;
+        let book_path = normalize_href(book_url.path());
+        let mut ctag = None;
+        let mut members = Vec::new();
+        for item in parse_multistatus(&response.body)? {
+            let Some(href) = item.href else { continue };
+            let Ok(url) = self.resolve_href(&href) else {
+                continue;
+            };
+            if normalize_href(url.path()) == book_path {
+                ctag = item.ctag.filter(|ctag| !ctag.is_empty());
+                continue;
+            }
+            if item.is_collection || !url.path().starts_with(&format!("{book_path}/")) {
+                continue;
+            }
+            members.push(ContactRef {
+                href,
+                etag: item.etag.filter(|etag| !etag.is_empty()),
+            });
+        }
+        Ok(BookListing { ctag, members })
+    }
+
+    /// Fetch the named members of an address book in one `REPORT`, rendered
+    /// in `version` when one is given. A member deleted since it was listed
+    /// comes back as a 404 `propstat` with no body and is simply absent from
+    /// the result; the caller compares against what it asked for.
+    pub async fn multiget_contacts(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        hrefs: &[String],
+        version: Option<Version>,
+    ) -> Result<Vec<DavContact>, CardDavError> {
+        if hrefs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for href in hrefs {
+            self.resolve_href(href)?;
+        }
+        self.query_contacts(token, addressbook_href, &multiget_body(hrefs, version))
             .await
     }
 
@@ -669,6 +767,7 @@ struct ParsedDavResponse {
     current_user_principal: Option<String>,
     addressbook_home: Option<String>,
     is_addressbook: bool,
+    is_collection: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -702,6 +801,9 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError>
                     if name == "addressbook" {
                         item.is_addressbook = true;
                     }
+                    if name == "collection" {
+                        item.is_collection = true;
+                    }
                     capture = match name.as_str() {
                         "href" => match stack.last().map(String::as_str) {
                             Some("current-user-principal") => Some(Capture::CurrentPrincipal),
@@ -720,10 +822,13 @@ fn parse_multistatus(xml: &[u8]) -> Result<Vec<ParsedDavResponse>, CardDavError>
             }
             Ok(Event::Empty(event)) => {
                 let name = String::from_utf8_lossy(event.local_name().as_ref()).into_owned();
-                if name == "addressbook"
-                    && let Some(item) = current.as_mut()
-                {
-                    item.is_addressbook = true;
+                if let Some(item) = current.as_mut() {
+                    if name == "addressbook" {
+                        item.is_addressbook = true;
+                    }
+                    if name == "collection" {
+                        item.is_collection = true;
+                    }
                 }
             }
             Ok(Event::Text(text)) => {
@@ -913,6 +1018,38 @@ mod tests {
                 .is_err()
         );
         assert!(client.resolve_href("//evil.example/dav/card/u/").is_err());
+    }
+
+    #[test]
+    fn multiget_body_names_each_href_escaped_and_the_version() {
+        let body = multiget_body(
+            &[
+                "/dav/card/u/default/a.vcf".to_owned(),
+                "/dav/card/u/default/b&c.vcf".to_owned(),
+            ],
+            Some(Version::V4),
+        );
+        assert!(body.contains("<card:addressbook-multiget"));
+        assert!(body.contains(r#"<card:address-data content-type="text/vcard" version="4.0"/>"#));
+        assert!(body.contains("<d:href>/dav/card/u/default/a.vcf</d:href>"));
+        assert!(body.contains("<d:href>/dav/card/u/default/b&amp;c.vcf</d:href>"));
+    }
+
+    #[test]
+    fn parses_collection_and_member_responses() {
+        let xml = br#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav" xmlns:cs="http://calendarserver.org/ns/">
+<d:response><d:href>/dav/card/u/default/</d:href><d:propstat><d:prop>
+<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><cs:getctag>"7"</cs:getctag>
+</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/dav/card/u/default/a.vcf</d:href><d:propstat><d:prop>
+<d:resourcetype/><d:getetag>"1"</d:getetag>
+</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let parsed = parse_multistatus(xml).unwrap();
+        assert!(parsed[0].is_collection && parsed[0].is_addressbook);
+        assert_eq!(parsed[0].ctag.as_deref(), Some("\"7\""));
+        assert!(!parsed[1].is_collection);
+        assert_eq!(parsed[1].etag.as_deref(), Some("\"1\""));
     }
 
     #[test]
