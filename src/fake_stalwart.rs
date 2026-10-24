@@ -68,6 +68,12 @@ pub struct State {
     /// An href the PROPFIND listing reports as a member although it lies
     /// outside the book (a misbehaving or malicious server).
     pub leak_href: Option<String>,
+    /// A card removed from the store right after a PROPFIND listed it: the
+    /// race between listing and fetch.
+    pub vanish_after_propfind: Option<String>,
+    /// Paths under this prefix answer 403 to every method: another
+    /// account's book, or a share without rights.
+    pub forbidden_prefix: Option<String>,
     next_etag: u64,
 }
 
@@ -189,6 +195,8 @@ impl FakeStalwart {
             drops: Vec::new(),
             ctag: 1000,
             leak_href: None,
+            vanish_after_propfind: None,
+            forbidden_prefix: None,
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -242,6 +250,13 @@ impl Respond for Responder {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         let mut state = self.state.lock().unwrap();
         let path = request.url.path().to_owned();
+        if state
+            .forbidden_prefix
+            .as_deref()
+            .is_some_and(|prefix| path.starts_with(prefix))
+        {
+            return ResponseTemplate::new(403);
+        }
         match request.method.as_str() {
             "PUT" => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
@@ -268,8 +283,7 @@ impl Respond for Responder {
                 |body| {
                     ResponseTemplate::new(200)
                         .insert_header("ETag", state.cards[&path].etag.as_str())
-                        .insert_header("Content-Type", "text/vcard; charset=utf-8")
-                        .set_body_string(body)
+                        .set_body_raw(body, "text/vcard; charset=utf-8")
                 },
             ),
             "DELETE" => {
@@ -319,9 +333,11 @@ impl Respond for Responder {
                     );
                 }
                 xml.push_str("</d:multistatus>");
-                ResponseTemplate::new(207)
-                    .insert_header("Content-Type", "application/xml; charset=utf-8")
-                    .set_body_string(xml)
+                if let Some(gone) = state.vanish_after_propfind.take() {
+                    state.cards.remove(&gone);
+                    state.ctag += 1;
+                }
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
             }
             "REPORT" if String::from_utf8_lossy(&request.body).contains("addressbook-multiget") => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
@@ -362,9 +378,7 @@ impl Respond for Responder {
                     }
                 }
                 xml.push_str("</d:multistatus>");
-                ResponseTemplate::new(207)
-                    .insert_header("Content-Type", "application/xml; charset=utf-8")
-                    .set_body_string(xml)
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
             }
             "REPORT" => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
@@ -397,9 +411,7 @@ impl Respond for Responder {
                     );
                 }
                 xml.push_str("</d:multistatus>");
-                ResponseTemplate::new(207)
-                    .insert_header("Content-Type", "application/xml; charset=utf-8")
-                    .set_body_string(xml)
+                ResponseTemplate::new(207).set_body_raw(xml, "application/xml; charset=utf-8")
             }
             _ => ResponseTemplate::new(405),
         }

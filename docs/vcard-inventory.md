@@ -97,9 +97,9 @@ Every write therefore:
    every reader that does not ask for 4.0 receive. A server that keeps the
    version answers the 3.0 request with 4.0 and produces no warning.
 
-`list_contacts` and `search_contacts` take the same optional `version` and
-return the server's rendering in it; without one they return the default
-rendering, which is what other clients see.
+`list_contacts`, `search_contacts` and `get_contact` take the same optional
+`version` and return the server's rendering in it; without one they return
+the default rendering, which is what other clients see.
 
 ## RFC 6350 §6 properties
 

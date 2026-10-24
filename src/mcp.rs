@@ -337,11 +337,18 @@ pub struct ContactPageResult {
     /// The address book's `getctag` when this page was listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctag: Option<String>,
-    /// True when the book changed since the cursor was issued: cards may
-    /// have been added or removed. A card added behind the cursor is not
+    /// True when the book changed since the enumeration began (the cursor
+    /// carries the first page's `ctag`, so once true it stays true): cards
+    /// may have been added or removed. A card added behind the cursor is not
     /// returned by this enumeration; start again from the first page for a
-    /// complete picture of the changed book.
+    /// complete picture of the changed book. On Stalwart the `ctag` moves
+    /// for any address book of the account, so the flag can also report an
+    /// edit in a sibling book.
     pub changed_since_cursor: bool,
+    /// Members of this page the server listed but returned no body for:
+    /// deleted between the listing and the fetch, or named differently by
+    /// the server in its two responses. Usually 0.
+    pub missing: usize,
 }
 
 /// A contact to create: a display name plus any of the update fields. Every
@@ -540,17 +547,9 @@ impl CardDavMcpService {
                 params.version,
             )
             .await?;
-            let contacts: Vec<ContactSummary> =
-                page.contacts.into_iter().map(contact_summary).collect();
-            count = Some(contacts.len());
-            structured_result(&ContactPageResult {
-                contacts,
-                complete: page.next_cursor.is_none(),
-                next_cursor: page.next_cursor,
-                total: page.total,
-                ctag: page.ctag,
-                changed_since_cursor: page.changed_since_cursor,
-            })
+            let result = page_result(page);
+            count = Some(result.contacts.len());
+            structured_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -999,6 +998,20 @@ fn write_result(written: contact_write::Written) -> ContactWriteResult {
     }
 }
 
+/// The tool's view of a page. `complete` is the signal callers stop on, so
+/// it is derived here, once, from the presence of a next cursor.
+fn page_result(page: contact_page::PageOutput) -> ContactPageResult {
+    ContactPageResult {
+        contacts: page.contacts.into_iter().map(contact_summary).collect(),
+        complete: page.next_cursor.is_none(),
+        next_cursor: page.next_cursor,
+        total: page.total,
+        ctag: page.ctag,
+        changed_since_cursor: page.changed_since_cursor,
+        missing: page.missing,
+    }
+}
+
 fn contact_summary(contact: DavContact) -> ContactSummary {
     match VCard::parse(&contact.vcard) {
         Ok(card) => ContactSummary {
@@ -1082,6 +1095,29 @@ mod tests {
             serde_json::from_str(r#"{"contact_href": "/dav/card/u/default/a.vcf", "contact": {}}"#)
                 .unwrap();
         assert!(params.contact.birthday.is_keep());
+    }
+
+    #[test]
+    fn a_page_is_complete_exactly_when_no_cursor_follows() {
+        let page = |next_cursor: Option<&str>| contact_page::PageOutput {
+            contacts: Vec::new(),
+            next_cursor: next_cursor.map(ToOwned::to_owned),
+            total: 3,
+            ctag: Some("\"1\"".to_owned()),
+            changed_since_cursor: false,
+            missing: 1,
+        };
+        let more = page_result(page(Some("c1.00")));
+        assert!(!more.complete);
+        assert_eq!(more.next_cursor.as_deref(), Some("c1.00"));
+        let done = page_result(page(None));
+        assert!(done.complete);
+        assert!(done.next_cursor.is_none());
+        assert_eq!(done.total, 3);
+        assert_eq!(done.missing, 1);
+        let json = serde_json::to_value(&done).unwrap();
+        assert_eq!(json["complete"], true);
+        assert!(json.get("next_cursor").is_none(), "absent, not null");
     }
 
     #[test]

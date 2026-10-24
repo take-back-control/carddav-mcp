@@ -94,6 +94,8 @@ fn list_contacts_body(version: Option<Version>) -> String {
 pub enum CardDavError {
     #[error("not authenticated to Stalwart CardDAV (token expired or bearer rejected)")]
     Unauthorized,
+    #[error("Stalwart refused access to this CardDAV resource (403)")]
+    Forbidden,
     #[error("CardDAV resource was not found")]
     NotFound,
     #[error("CardDAV write conflicted with the current ETag")]
@@ -184,6 +186,7 @@ struct DavHttpResponse {
     body: Vec<u8>,
     etag: Option<String>,
     location: Option<String>,
+    content_type: Option<String>,
 }
 
 impl CardDavClient {
@@ -348,7 +351,9 @@ impl CardDavClient {
                 continue;
             };
             if normalize_href(url.path()) == book_path {
-                ctag = item.ctag.filter(|ctag| !ctag.is_empty());
+                if let Some(found) = item.ctag.filter(|ctag| !ctag.is_empty()) {
+                    ctag = Some(found);
+                }
                 continue;
             }
             if item.is_collection || !url.path().starts_with(&format!("{book_path}/")) {
@@ -360,6 +365,13 @@ impl CardDavClient {
             });
         }
         Ok(BookListing { ctag, members })
+    }
+
+    /// The path an href names on this server, with no trailing slash: the
+    /// form two hrefs for the same resource are compared in, whatever spelling
+    /// (relative, absolute, trailing slash) the caller or the server used.
+    pub fn href_path(&self, href: &str) -> Result<String, CardDavError> {
+        Ok(normalize_href(self.resolve_href(href)?.path()))
     }
 
     /// Fetch the named members of an address book in one `REPORT`, rendered
@@ -481,6 +493,21 @@ impl CardDavClient {
                 return Err(CardDavError::Upstream {
                     status: status.as_u16(),
                 });
+            }
+        }
+        // A same-origin href can name a calendar object or a file; the
+        // server says so in the Content-Type and this is not a vCard then.
+        if let Some(content_type) = response.content_type.as_deref() {
+            let media = content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if media != "text/vcard" && media != "text/x-vcard" {
+                return Err(CardDavError::InvalidData(format!(
+                    "resource is not a vCard (Content-Type {media})"
+                )));
             }
         }
         let vcard = String::from_utf8(response.body)
@@ -628,7 +655,17 @@ impl CardDavClient {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        // 401 is the bearer's problem and the session's: evict and tell the
+        // client to reconnect. 403 is the server's answer about one resource
+        // (another account's book, a share without rights) and says nothing
+        // about the token, so the token's validation stays.
+        if status == StatusCode::UNAUTHORIZED {
             let snippet = read_prefix(response, ERROR_SNIPPET_BYTES).await;
             warn!(
                 status = status.as_u16(),
@@ -638,6 +675,10 @@ impl CardDavClient {
             self.evict(token);
             return Err(CardDavError::Unauthorized);
         }
+        if status == StatusCode::FORBIDDEN {
+            debug!("Stalwart CardDAV refused access to a resource (403)");
+            return Err(CardDavError::Forbidden);
+        }
 
         let body = read_limited(response, self.max_response_bytes).await?;
         Ok(DavHttpResponse {
@@ -645,6 +686,7 @@ impl CardDavClient {
             body,
             etag,
             location,
+            content_type,
         })
     }
 

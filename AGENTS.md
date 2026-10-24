@@ -434,6 +434,13 @@ cargo test --all-features --locked
 - **A cursor that does not name its book is a cross-book read.** The same
   href-after-cursor logic applied to another address book returns that book's
   cards past an unrelated position and reports it as a continuation. The
-  cursor carries the book and the page refuses a mismatch before any fetch;
-  members the server lists outside the book are dropped at the client, since
-  the server, not the request, decides what a `PROPFIND` returns.
+  cursor carries the book (as a path on this server, so spellings of the
+  same href agree) and the page refuses a mismatch before any request;
+  members the server lists outside the book are dropped at the client, and
+  `default2/` is not under `default/`: the prefix test needs the trailing
+  slash, which a review mutation showed no test had pinned.
+- **401 and 403 are different signals.** 401 is about the bearer and ends
+  the session; 403 is the server's answer about one resource (another
+  account's book, a share without rights). Mapping both to "reconnect" made
+  `get_contact` on a colleague's href tell the user their session expired
+  and threw away a valid token's cached validation. Only 401 evicts.

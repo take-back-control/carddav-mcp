@@ -9,16 +9,27 @@ This project follows semantic versioning.
 - `list_contacts` pages: up to `limit` (max 100) cards per call in href order,
   `next_cursor` for the following page, `complete`, `total` and the book's
   `ctag`. The cursor is opaque, bound to the address book it was issued for
-  (another book refuses it) and carries the `ctag` of its page, so
-  `changed_since_cursor` says when cards were added or removed during the
-  enumeration. A card that exists throughout is returned exactly once; a card
-  added behind the cursor is not revisited. Before, the tool fetched every
+  (another book refuses it, before any request is made) and carries the
+  `ctag` from the enumeration's first page, so `changed_since_cursor` says,
+  on every later page, whether cards were added or removed since the
+  enumeration began (on Stalwart the `ctag` is per account, so a sibling
+  book's edit is reported too). `missing` counts members of the page the
+  server listed but returned no body for. A card that exists throughout is
+  returned exactly once; a card added behind the cursor is not revisited. Before, the tool fetched every
   card's body and returned the first `limit`, so a book of 366 could never be
   enumerated past 100.
 - `get_contact(contact_href, version)`: one card by href with its `ETag`,
   rendered as the server does by default or in the requested version. Hrefs
-  off this server's DAV origin are refused; the server's permissions decide
-  the rest.
+  off this server's DAV origin are refused, a same-origin resource that is
+  not a vCard (a calendar object) is refused by its `Content-Type`, and the
+  server's permissions decide the rest.
+
+### Fixed
+
+- A 403 from Stalwart (another account's resource, a share without rights)
+  was reported as "session expired, reconnect" and dropped the token's cached
+  validation. It is now an `invalid_params` error naming the refusal; only a
+  401 ends the session.
 
 ### Changed
 

@@ -29,8 +29,8 @@ pub const MAX_PAGE: usize = 100;
 const CURSOR_PREFIX: &str = "c1.";
 const MAX_CURSOR_CHARS: usize = 4096;
 
-/// Where an enumeration stands: the book, the last href returned and the
-/// book's `getctag` when that page was built.
+/// Where an enumeration stands: the book (as a path on this server), the
+/// last href returned and the book's `getctag` when the enumeration began.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub book: String,
@@ -63,8 +63,10 @@ pub struct Page {
     pub next: Option<Cursor>,
     /// Members in the book when the listing was taken.
     pub total: usize,
-    /// The book's `getctag` differs from the one in the cursor, so cards may
-    /// have been added or removed since the enumeration began.
+    /// The book's `getctag` differs from the one recorded when the
+    /// enumeration began, so cards may have been added or removed since.
+    /// The cursor carries that first `ctag` forward, so once true this stays
+    /// true for the rest of the enumeration.
     pub changed_since_cursor: bool,
 }
 
@@ -72,22 +74,30 @@ fn book_key(href: &str) -> &str {
     href.trim_end_matches('/')
 }
 
-/// Cut the page after `cursor` from `listing`. The cursor must belong to the
-/// same book; `limit` is clamped to `1..=MAX_PAGE`.
-pub fn page(
-    listing: &BookListing,
-    book_href: &str,
-    cursor: Option<&Cursor>,
-    limit: usize,
-) -> Result<Page, ErrorData> {
+/// Refuse a cursor that names another book. Called before any request is
+/// made with the cursor.
+pub fn check_book(cursor: Option<&Cursor>, book_path: &str) -> Result<(), ErrorData> {
     if let Some(cursor) = cursor
-        && book_key(&cursor.book) != book_key(book_href)
+        && book_key(&cursor.book) != book_key(book_path)
     {
         return Err(ErrorData::invalid_params(
             "`cursor` was issued for another address book",
             None,
         ));
     }
+    Ok(())
+}
+
+/// Cut the page after `cursor` from `listing`. `book_path` is the book as a
+/// path on this server; the cursor must name the same one. `limit` is
+/// clamped to `1..=MAX_PAGE`.
+pub fn page(
+    listing: &BookListing,
+    book_path: &str,
+    cursor: Option<&Cursor>,
+    limit: usize,
+) -> Result<Page, ErrorData> {
+    check_book(cursor, book_path)?;
     let limit = limit.clamp(1, MAX_PAGE);
     let mut members: Vec<&ContactRef> = listing.members.iter().collect();
     members.sort_by(|a, b| a.href.cmp(&b.href));
@@ -100,16 +110,19 @@ pub fn page(
         .collect();
     let has_more = remaining.len() > limit;
     let refs: Vec<ContactRef> = remaining.into_iter().take(limit).cloned().collect();
+    // The enumeration's first ctag travels in every later cursor, so the
+    // change flag compares against the start, not the previous page.
+    let origin_ctag = cursor.map_or_else(|| listing.ctag.clone(), |cursor| cursor.ctag.clone());
     let next = if has_more {
         refs.last().map(|last| Cursor {
-            book: book_key(book_href).to_owned(),
+            book: book_key(book_path).to_owned(),
             after: last.href.clone(),
-            ctag: listing.ctag.clone(),
+            ctag: origin_ctag.clone(),
         })
     } else {
         None
     };
-    let changed_since_cursor = cursor.is_some_and(|cursor| cursor.ctag != listing.ctag);
+    let changed_since_cursor = cursor.is_some_and(|_| origin_ctag != listing.ctag);
     Ok(Page {
         refs,
         next,
@@ -126,11 +139,17 @@ pub struct PageOutput {
     pub total: usize,
     pub ctag: Option<String>,
     pub changed_since_cursor: bool,
+    /// Members of this page the server listed but did not return a body
+    /// for: deleted between the listing and the fetch, or named differently
+    /// by the server in the two responses.
+    pub missing: usize,
 }
 
-/// List, cut, fetch. A member that vanished between the listing and the
-/// multiget is skipped (the server answers 404 for it), and the bodies are
-/// returned in href order whatever order the server used.
+/// List, cut, fetch. The cursor is checked against the book before any
+/// request. A member that vanished between the listing and the multiget is
+/// counted in `missing` (the server answers 404 for it), bodies are matched
+/// to the page by resolved path and returned in href order whatever order
+/// the server used.
 pub async fn list_page(
     client: &CardDavClient,
     token: &str,
@@ -139,26 +158,38 @@ pub async fn list_page(
     limit: usize,
     version: Option<Version>,
 ) -> Result<PageOutput, ErrorData> {
+    let book_path = client.href_path(book_href).map_err(map_carddav_err)?;
     let cursor = cursor.map(Cursor::decode).transpose()?;
+    check_book(cursor.as_ref(), &book_path)?;
     let listing = client
         .list_contact_refs(token, book_href)
         .await
         .map_err(map_carddav_err)?;
-    let page = page(&listing, book_href, cursor.as_ref(), limit)?;
+    let page = page(&listing, &book_path, cursor.as_ref(), limit)?;
     let hrefs: Vec<String> = page.refs.iter().map(|r| r.href.clone()).collect();
+    let wanted: Vec<String> = hrefs
+        .iter()
+        .filter_map(|href| client.href_path(href).ok())
+        .collect();
     let mut contacts = client
         .multiget_contacts(token, book_href, &hrefs, version)
         .await
         .map_err(map_carddav_err)?;
-    contacts.retain(|contact| hrefs.iter().any(|href| href == &contact.href));
+    contacts.retain(|contact| {
+        client
+            .href_path(&contact.href)
+            .is_ok_and(|path| wanted.contains(&path))
+    });
     contacts.sort_by(|a, b| a.href.cmp(&b.href));
     contacts.dedup_by(|a, b| a.href == b.href);
+    let missing = hrefs.len().saturating_sub(contacts.len());
     Ok(PageOutput {
         contacts,
         next_cursor: page.next.map(|cursor| cursor.encode()),
         total: page.total,
         ctag: listing.ctag,
         changed_since_cursor: page.changed_since_cursor,
+        missing,
     })
 }
 
@@ -301,6 +332,35 @@ mod tests {
         assert_eq!(page.refs[0].href, format!("{BOOK}b.vcf"));
     }
 
+    #[test]
+    fn the_change_flag_sticks_for_the_rest_of_the_enumeration() {
+        // Three pages of one; the book changes between pages 1 and 2 and is
+        // then quiet. A caller deciding on the last page must still see it.
+        let hrefs: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|n| format!("{BOOK}{n}.vcf"))
+            .collect();
+        let refs: Vec<&str> = hrefs.iter().map(String::as_str).collect();
+        let first = page(&listing_of(&refs, "\"1\""), BOOK, None, 1).unwrap();
+        assert!(!first.changed_since_cursor);
+        let c1 = first.next.unwrap();
+        assert_eq!(c1.ctag.as_deref(), Some("\"1\""));
+        let second = page(&listing_of(&refs, "\"2\""), BOOK, Some(&c1), 1).unwrap();
+        assert!(second.changed_since_cursor);
+        let c2 = second.next.unwrap();
+        assert_eq!(
+            c2.ctag.as_deref(),
+            Some("\"1\""),
+            "the origin ctag travels on"
+        );
+        let third = page(&listing_of(&refs, "\"2\""), BOOK, Some(&c2), 1).unwrap();
+        assert!(
+            third.changed_since_cursor,
+            "still reported on the last page"
+        );
+        assert!(third.next.is_none());
+    }
+
     fn card(n: usize) -> String {
         format!(
             "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:fixture-page-{n:03}\r\nFN:Fixture Page {n:03}\r\nN:Page;Fixture {n:03};;;\r\nEMAIL;TYPE=INTERNET:page{n:03}@example.test\r\nEND:VCARD\r\n"
@@ -433,8 +493,13 @@ mod tests {
         seed(&fake, BOOK, 0..3);
         seed(&fake, OTHER_BOOK, 0..1);
         let client = fake.client();
+        // `default2` shares the prefix of `default` and is still another
+        // book; a second response naming the collection must not reset its
+        // ctag either.
+        seed(&fake, "/dav/card/u/default2/", 0..1);
         for leak in [
             format!("{OTHER_BOOK}fixture-page-000.vcf"),
+            "/dav/card/u/default2/fixture-page-000.vcf".to_owned(),
             "https://evil.example/dav/card/u/default/x.vcf".to_owned(),
             "/dav/card/u/default".to_owned(),
         ] {
@@ -442,6 +507,7 @@ mod tests {
             let listing = client.list_contact_refs(TOKEN, BOOK).await.unwrap();
             assert_eq!(listing.members.len(), 3, "leak {leak} was dropped");
             assert!(listing.members.iter().all(|m| m.href.starts_with(BOOK)));
+            assert!(listing.ctag.is_some(), "ctag kept despite {leak}");
             let out = list_page(&client, TOKEN, BOOK, None, 10, None)
                 .await
                 .unwrap();
@@ -460,6 +526,7 @@ mod tests {
             .await
             .unwrap();
         let cursor = first.next_cursor.unwrap();
+        let requests_before = fake.server.received_requests().await.unwrap().len();
         let error = list_page(&client, TOKEN, BOOK, Some(&cursor), 2, None)
             .await
             .unwrap_err();
@@ -468,10 +535,103 @@ mod tests {
             "{}",
             error.message
         );
+        assert_eq!(
+            fake.server.received_requests().await.unwrap().len(),
+            requests_before,
+            "refused before any request reached the server"
+        );
+        // The same book spelled as an absolute URL is the same book.
+        let absolute = format!("{}{OTHER_BOOK}", fake.server.uri());
+        let second = list_page(&client, TOKEN, &absolute, Some(&cursor), 2, None)
+            .await
+            .unwrap();
+        assert_eq!(second.contacts.len(), 2);
         let error = list_page(&client, TOKEN, BOOK, Some("c1.not-hex"), 2, None)
             .await
             .unwrap_err();
         assert!(error.message.contains("not one this server issued"));
+    }
+
+    #[tokio::test]
+    async fn a_member_that_vanishes_between_listing_and_fetch_is_counted_missing() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..5);
+        let gone = format!("{BOOK}fixture-page-002.vcf");
+        fake.with(|state| state.vanish_after_propfind = Some(gone.clone()));
+        let client = fake.client();
+        let out = list_page(&client, TOKEN, BOOK, None, 10, None)
+            .await
+            .unwrap();
+        assert_eq!(out.total, 5);
+        assert_eq!(out.contacts.len(), 4);
+        assert_eq!(out.missing, 1);
+        assert!(!out.contacts.iter().any(|c| c.href == gone));
+    }
+
+    #[tokio::test]
+    async fn a_forbidden_resource_is_refused_without_ending_the_session() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..1);
+        fake.with(|state| state.forbidden_prefix = Some("/dav/card/someone-else/".to_owned()));
+        let client = fake.client();
+        let error = fetch(&client, TOKEN, "/dav/card/someone-else/default/x.vcf", None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("refused access"),
+            "{}",
+            error.message
+        );
+        assert_ne!(error.code.0, crate::audit::AUTH_EXPIRED_CODE);
+        let error = list_page(
+            &client,
+            TOKEN,
+            "/dav/card/someone-else/default/",
+            None,
+            5,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("refused access"),
+            "{}",
+            error.message
+        );
+        assert_ne!(error.code.0, crate::audit::AUTH_EXPIRED_CODE);
+        // The book that is ours still answers with the same client.
+        assert_eq!(
+            list_page(&client, TOKEN, BOOK, None, 5, None)
+                .await
+                .unwrap()
+                .total,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_resource_that_is_not_a_vcard_is_refused() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/dav/cal/u/default/event.ics"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .set_body_raw(
+                        "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+                        "text/calendar; charset=utf-8",
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let client = CardDavClient::new(&server.uri(), None, 1 << 20).unwrap();
+        let error = fetch(&client, TOKEN, "/dav/cal/u/default/event.ics", None)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("not a vCard"), "{}", error.message);
+        assert!(error.message.contains("text/calendar"), "{}", error.message);
     }
 
     #[tokio::test]

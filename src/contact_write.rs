@@ -66,6 +66,7 @@ pub fn map_carddav_err(error: CardDavError) -> ErrorData {
             None,
         ),
         CardDavError::NotFound
+        | CardDavError::Forbidden
         | CardDavError::Conflict
         | CardDavError::TooLarge
         | CardDavError::InvalidHref(_)
