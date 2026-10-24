@@ -32,8 +32,19 @@
 //! caller's home when `assisted_discovery` is on, as Stalwart does), 403 on
 //! every write to a `read_only` book, and `sync-collection` over a change
 //! log with Stalwart's token shape and its quirks: an unparseable token is
-//! answered as an initial report, and a report over `sync_max_results`
-//! entries is cut with a 507 for the collection.
+//! answered as an initial report; a parseable one is a delta since its id,
+//! whether or not such a state existed; the account's deleted paths are
+//! reported in every book's report (tombstones are account-wide); a listing
+//! or report over `max_results` entries is cut with a 507 for the
+//! collection; a book under `invisible_prefix` (one the caller may not read,
+//! in an account that shares another) is a 404 to `PROPFIND` and an empty
+//! 207 to a sync report. Not emulated, each a place a defect could hide: the
+//! collection's own response in a *delta* appears here on every report where
+//! Stalwart emits it only when the container changed; a `sync-collection` on
+//! a home lists the home's cards here where Stalwart lists its collections;
+//! a `limit` in the request is ignored here (the client never sends one);
+//! the account-level 403 for an account that shares nothing is
+//! `forbidden_prefix`, set by the test, not derived from `books`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -145,8 +156,13 @@ pub struct State {
     /// the latest id.
     pub changes: Vec<(u64, String)>,
     change_id: u64,
-    /// Cut a `sync-collection` report over this many entries with a 507.
-    pub sync_max_results: Option<usize>,
+    /// Stalwart's `max-results`: a listing or a sync report over this many
+    /// entries is cut and marked with a 507 for the collection.
+    pub max_results: Option<usize>,
+    /// Paths under this prefix are a book the caller may not read inside an
+    /// account that shares another with them: `PROPFIND` answers 404, a sync
+    /// report is empty with a token, writes answer 403.
+    pub invisible_prefix: Option<String>,
     /// Put a response for the collection itself at the head of every sync
     /// report, as a server reporting the container does; it is not a member.
     pub sync_reports_collection: bool,
@@ -343,7 +359,8 @@ impl FakeStalwart {
             books: BTreeMap::new(),
             changes: Vec::new(),
             change_id: 0,
-            sync_max_results: None,
+            max_results: None,
+            invisible_prefix: None,
             sync_reports_collection: true,
             vanish_after_report: None,
             requests: Vec::new(),
@@ -414,6 +431,30 @@ impl Respond for Responder {
             && state.book_of(&path).is_some_and(|book| book.read_only)
         {
             return ResponseTemplate::new(403);
+        }
+        if state
+            .invisible_prefix
+            .as_deref()
+            .is_some_and(|prefix| path.starts_with(prefix))
+        {
+            let body = String::from_utf8_lossy(&request.body);
+            return match request.method.as_str() {
+                "REPORT" if body.contains("sync-collection") => {
+                    ResponseTemplate::new(207).set_body_raw(
+                        format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:sync-token>{}</d:sync-token></d:multistatus>"#,
+                            state.sync_token()
+                        ),
+                        "application/xml; charset=utf-8",
+                    )
+                }
+                "REPORT" => ResponseTemplate::new(207).set_body_raw(
+                    r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>"#,
+                    "application/xml; charset=utf-8",
+                ),
+                "PROPFIND" | "GET" => ResponseTemplate::new(404),
+                _ => ResponseTemplate::new(403),
+            };
         }
         match request.method.as_str() {
             "PUT" => {
@@ -528,12 +569,19 @@ impl Respond for Responder {
                     state.emit(&book),
                     state.ctag
                 );
-                let members: Vec<(String, String)> = state
+                let mut members: Vec<(String, String)> = state
                     .cards
                     .iter()
                     .filter(|(card, _)| card.starts_with(&book))
                     .map(|(card, stored)| (card.clone(), stored.etag.clone()))
                     .collect();
+                let truncated = match state.max_results {
+                    Some(max) if members.len() > max => {
+                        members.truncate(max);
+                        true
+                    }
+                    _ => false,
+                };
                 if let Some(leak) = state.leak_href.clone() {
                     let _ = write!(
                         xml,
@@ -546,6 +594,13 @@ impl Respond for Responder {
                         "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                         state.emit(&card_path),
                         crate::carddav_client::escape_xml(&etag)
+                    );
+                }
+                if truncated {
+                    let _ = write!(
+                        xml,
+                        "<d:response><d:href>{}</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error></d:response>",
+                        state.emit(&book)
                     );
                 }
                 xml.push_str("</d:multistatus>");
@@ -581,21 +636,26 @@ impl Respond for Responder {
                             .collect()
                     },
                     |since| {
+                        // Present members are the book's; deleted paths are
+                        // the whole account's, as Stalwart reports them.
                         let mut latest: BTreeMap<String, Option<String>> = BTreeMap::new();
                         for (id, changed) in &state.changes {
-                            if *id > since && changed.starts_with(&book) {
-                                latest.insert(
-                                    changed.clone(),
-                                    state.cards.get(changed).map(|stored| stored.etag.clone()),
-                                );
+                            if *id <= since {
+                                continue;
                             }
+                            let present =
+                                state.cards.get(changed).map(|stored| stored.etag.clone());
+                            if present.is_some() && !changed.starts_with(&book) {
+                                continue;
+                            }
+                            latest.insert(changed.clone(), present);
                         }
                         latest.into_iter().collect()
                     },
                 );
                 let mut token = state.sync_token();
                 let mut truncated = false;
-                if let Some(max) = state.sync_max_results
+                if let Some(max) = state.max_results
                     && entries.len() > max
                 {
                     entries.truncate(max);
@@ -610,7 +670,7 @@ impl Respond for Responder {
                 if state.sync_reports_collection {
                     let _ = write!(
                         xml,
-                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>&quot;{}&quot;</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                        "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><card:addressbook/></d:resourcetype><d:getetag>&quot;{}&quot;</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                         state.emit(&book),
                         state.ctag
                     );
@@ -620,7 +680,7 @@ impl Respond for Responder {
                         Some(etag) => {
                             let _ = write!(
                                 xml,
-                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
+                                "<d:response><d:href>{}</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>{}</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>",
                                 state.emit(&href),
                                 crate::carddav_client::escape_xml(&etag)
                             );

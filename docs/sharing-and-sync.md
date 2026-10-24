@@ -28,12 +28,14 @@ listed. The same book reached twice is listed once. Each entry carries:
 
 `rights` is a reading of `privileges` as Stalwart spells them: a member of the
 owning account holds `all`; a `DAV:read` grant renders `read` and
-`read-current-user-privilege-set`; `write-content` means cards may be created
-and updated (Stalwart stores a `DAV:write-content` grant as `AddItems`,
-`Modify` and `ModifyItems`, and renders `ModifyItems` as `write-content` while
-`AddItems` has no spelling); `write` means cards, and the book itself, may be
-deleted. So `read-write` is `read` plus `write-content`, and whether
-`delete_contact` will succeed is `write` in `privileges`.
+`read-current-user-privilege-set`; `write-content` is the proxy for "cards may
+be created and updated" (Stalwart stores a `DAV:write-content` grant as
+`AddItems`, `Modify` and `ModifyItems`, and renders `ModifyItems` as
+`write-content` while `AddItems` has no spelling); `write` is the proxy for
+"cards may be deleted" (Stalwart renders both `RemoveItems`, cards, and
+`Delete`, the book itself, as `write`; a `DAV:write` grant stores both). So
+`read-write` is `read` plus `write-content`, and whether `delete_contact` will
+succeed is, for grants made over DAV, `write` in `privileges`.
 
 ### What each tool needs
 
@@ -65,8 +67,18 @@ forwards, with the caller's own bearer.
   because any agent holding the owner's session could otherwise share the
   owner's contacts.
 - **Revocation takes effect at the next request.** Nothing is cached per
-  book: after a revoke, the next listing omits the book and the next read of
-  it is refused.
+  book: after a revoke, the next read of it is refused and the next listing
+  omits it. With assisted discovery off, the caller's cached home set (one
+  hour) may still name the revoked account's home; that home now answers 403
+  or 404, the listing skips it and drops the cached discovery, so the caller's
+  own books are listed and the following call re-reads the home set.
+- **A book the caller may not read is refused, not shown empty.** Inside an
+  account that shares *another* book with the caller, Stalwart answers a
+  `sync-collection` on an unshared book with an empty report and a token,
+  which would read as "complete, nothing changed". Every sync pass therefore
+  starts with a `PROPFIND` of the href, which Stalwart refuses for such a book
+  (404), and which also turns a home or any other collection into a clear
+  refusal. `list_contacts` lists with a `PROPFIND` and is refused the same way.
 
 ## Incremental sync
 
@@ -138,16 +150,30 @@ report returns a truncated list under a token for the whole book.
   embedded server tokens are not shaped like Stalwart's is refused before any
   request, with instructions to start over without a token.
 - A report the server truncates (`507` with
-  `number-of-matches-within-limits`, Stalwart's `max-results`) is refused the
-  same way: on an initial pass the message points at `list_contacts`, on a
-  delta at starting over. It is never treated as a page.
-- Stalwart answers a syntactically valid token it does not know with an
-  initial report rather than `DAV:valid-sync-token`. The wrapper's shape
-  check catches tampering; a correctly shaped foreign token still reaches the
-  server and is answered as a full listing with `initial: false` (pinned and
-  documented, not fixable from here). Stalwart does not purge the DAV change
-  log by default (`max-changes-history` is an email retention setting), so an
-  old token is served in full.
+  `number-of-matches-within-limits`, Stalwart's `max-results`, 2000 by
+  default) is refused the same way and never treated as a page. The same cap
+  applies to a `PROPFIND` listing, so `list_contacts` refuses a truncated
+  listing too rather than answering it as complete; a book over the cap
+  cannot be read completely by either tool until the server's limit is
+  raised.
+- Stalwart never answers `DAV:valid-sync-token`. A token its parser cannot
+  read (another server's) is answered as an *initial* report; a token it can
+  read, `urn:stalwart:davsync:<id>`, is a delta since that id whether or not
+  such a state ever existed, so an id ahead of the server (the server
+  restored from backup, or the token altered) yields an empty report under a
+  current token, which would read as "quiet" while the mirror diverges. The
+  wrapper refuses a token whose embedded server tokens are not shaped like
+  Stalwart's, and refuses a report whose token id is below the id it asked
+  about, both with instructions to start over. A correctly shaped foreign
+  token that Stalwart cannot parse still reaches the server and is answered
+  as a full listing with `initial: false` (pinned and documented, not
+  fixable from here). Stalwart does not purge the DAV change log by default
+  (`max-changes-history` is an email retention setting), so an old token is
+  served in full.
+- Stalwart reports the account's deleted paths for *every* address book in
+  one book's report. Tombstones outside the requested book are dropped and
+  not held against the request; a deletion in a sibling book leaves this
+  book's delta quiet.
 
 ### Relation to paging
 

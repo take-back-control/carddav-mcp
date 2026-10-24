@@ -113,7 +113,7 @@ pub async fn create(
                 )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
-                        "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself."
+                        "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself, or, on a shared address book without `write`, ask its owner to."
                     ),
                     Some(json!({ "href": href, "etag": written.etag })),
                 )),

@@ -80,11 +80,18 @@ fn sync_collection_body(since: Option<&str>) -> String {
 <d:sync-collection xmlns:d="DAV:">
   <d:sync-token>{}</d:sync-token>
   <d:sync-level>1</d:sync-level>
-  <d:prop><d:getetag/></d:prop>
+  <d:prop><d:resourcetype/><d:getetag/></d:prop>
 </d:sync-collection>"#,
         escape_xml(since.unwrap_or_default())
     )
 }
+
+/// What one href is: an address book, another collection, a card, or nothing
+/// the caller may see.
+const RESOURCETYPE_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop><d:resourcetype/></d:prop>
+</d:propfind>"#;
 
 /// RFC 6352 §8.7 `addressbook-multiget`: the named members, each rendered in
 /// `version` when one is given.
@@ -392,19 +399,37 @@ impl CardDavClient {
     ) -> Result<Vec<DavAddressBook>, CardDavError> {
         let discovery = self.discover(token).await?;
         let me = self.href_path(&discovery.principal_href)?;
-        // Paths are compared decoded (`@` and `%40` are one account), and the
-        // same book reached through two homes is listed once.
-        let mut home_paths = Vec::new();
+        // Paths are compared decoded (`@` and `%40` are one account); a home
+        // named twice is read once, and a book reached through two homes is
+        // listed once.
+        let mut homes: Vec<(String, String)> = Vec::new();
         for home in &discovery.addressbook_home_hrefs {
-            home_paths.push(self.href_path(home)?);
+            let path = self.href_path(home)?;
+            if !homes.iter().any(|(_, known)| *known == path) {
+                homes.push((home.clone(), path));
+            }
         }
+        let home_paths: Vec<String> = homes.iter().map(|(_, path)| path.clone()).collect();
         let mut seen = HashSet::new();
         let mut books = Vec::new();
-        for home in &discovery.addressbook_home_hrefs {
+        for (index, (home, _)) in homes.iter().enumerate() {
             let home_url = self.resolve_href(home)?;
-            let response = self
+            let response = match self
                 .propfind(token, home_url, "1", LIST_ADDRESSBOOKS_BODY)
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                // A secondary home comes from a cached discovery; when the
+                // server no longer grants it (a share revoked since), the
+                // caller's own books are still theirs to list. Drop the cached
+                // discovery so the next call re-reads the home set.
+                Err(error @ (CardDavError::Forbidden | CardDavError::NotFound)) if index > 0 => {
+                    debug!(%error, "a secondary address-book home is no longer reachable; skipped");
+                    self.evict(token);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             for item in parse_multistatus(&response.body)? {
                 let Some(href) = item.href else { continue };
                 let path = self.href_path(&href)?;
@@ -442,14 +467,44 @@ impl CardDavClient {
         Ok(books)
     }
 
+    /// Whether `href` names an address book the caller may read, from one
+    /// `PROPFIND` with `Depth: 0`. A book the caller has no right to is a 404
+    /// or 403 from Stalwart, which arrive as errors; a collection that is not
+    /// an address book (a home) answers `false`.
+    pub async fn is_addressbook(&self, token: &str, href: &str) -> Result<bool, CardDavError> {
+        let url = self.resolve_href(href)?;
+        let path = normalize_href(&decoded_path(&url));
+        let response = self.propfind(token, url, "0", RESOURCETYPE_BODY).await?;
+        let mut found = None;
+        for item in parse_multistatus(&response.body)? {
+            let Some(item_href) = item.href.as_deref() else {
+                continue;
+            };
+            // A status-only response (a 507 marker) says nothing about the
+            // resource's type; the propstat response does.
+            if item.status.is_some_and(|status| status >= 400) || found.is_some() {
+                continue;
+            }
+            if let Ok(item_url) = self.resolve_href(item_href)
+                && normalize_href(&decoded_path(&item_url)) == path
+            {
+                found = Some(item.is_addressbook);
+            }
+        }
+        found.ok_or(CardDavError::NotFound)
+    }
+
     /// RFC 6578 `sync-collection` on one address book: every member with its
     /// `ETag` when `since` is `None`, else the members changed and the members
     /// deleted since the server state `since` names, plus the server's token
-    /// for the state reported. Hrefs are confined to the book as
+    /// for the state reported. Present members are confined to the book as
     /// [`list_contact_refs`](Self::list_contact_refs) confines a listing; the
-    /// collection's own response (a renamed book) is not a member. On Stalwart
-    /// a token it does not recognise is answered as an initial report, not
-    /// refused, so callers must validate what they send.
+    /// collection's own response (a renamed book) is not a member. Stalwart
+    /// reports the account's deleted paths for *every* address book in one
+    /// book's report, so a tombstone outside the book is dropped without
+    /// being held against the request. On Stalwart a token it does not
+    /// recognise is answered as an initial report, not refused, so callers
+    /// must validate what they send.
     pub async fn sync_collection(
         &self,
         token: &str,
@@ -491,13 +546,15 @@ impl CardDavClient {
             if normalize_href(&path) == book_path {
                 continue;
             }
-            if !path.starts_with(&format!("{book_path}/")) {
-                outside += 1;
-                continue;
-            }
+            let inside = path.starts_with(&format!("{book_path}/"));
             match item.status {
-                Some(status) if status == StatusCode::NOT_FOUND.as_u16() => deleted.push(href),
+                Some(status) if status == StatusCode::NOT_FOUND.as_u16() => {
+                    if inside {
+                        deleted.push(href);
+                    }
+                }
                 Some(status) if status >= 400 => {}
+                _ if !inside => outside += 1,
                 _ if item.is_collection => {}
                 _ => members.push(ContactRef {
                     href,
@@ -560,6 +617,14 @@ impl CardDavClient {
         let mut outside = 0usize;
         for item in parse_multistatus(&response.body)? {
             let Some(href) = item.href else { continue };
+            // Stalwart caps every listing at its `max-results` and marks the
+            // cut with a 507 for the collection. A cut listing presented as
+            // the book is the loss paging exists to prevent.
+            if item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16()) {
+                return Err(CardDavError::InvalidData(format!(
+                    "the server truncated the listing of {addressbook_href} (its max-results is below the book's size), so the book cannot be enumerated completely"
+                )));
+            }
             let Ok(url) = self.resolve_href(&href) else {
                 outside += 1;
                 continue;
@@ -1584,6 +1649,13 @@ mod tests {
         );
         assert_eq!(Rights::classify(&set(&["read", "write"])), Rights::Custom);
         assert_eq!(Rights::classify(&set(&["write-content"])), Rights::Custom);
+        // `Acl::Share` renders `read-acl` + `write-acl`; a sharer is not a
+        // plain reader.
+        assert_eq!(
+            Rights::classify(&set(&["read", "read-acl", "write-acl"])),
+            Rights::Custom
+        );
+        assert_eq!(Rights::classify(&set(&["read", "bind"])), Rights::Custom);
         assert_eq!(Rights::classify(&set(&[])), Rights::None);
         assert_eq!(
             serde_json::to_value(Rights::ReadWrite).unwrap(),
@@ -1689,6 +1761,95 @@ mod tests {
         let hrefs: Vec<&str> = books.iter().map(|b| b.href.as_str()).collect();
         assert_eq!(hrefs, vec!["/dav/card/u/default/", "/dav/card/o/team/"]);
         assert!(books[1].shared && books[1].rights == Rights::Read);
+        assert_eq!(
+            fake.with(|state| state
+                .requests
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()),
+            4,
+            "discovery, principal, two distinct homes: the repeated home is read once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secondary_home_the_server_no_longer_grants_is_skipped_and_rediscovered() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.assisted_discovery = false;
+            state.homes = vec!["/dav/card/u/".to_owned(), "/dav/card/o/".to_owned()];
+            state.add_book(
+                "/dav/card/u/default/",
+                "Contacts",
+                "/dav/pal/u/",
+                OWNER_PRIVILEGES,
+                false,
+            );
+            state.add_book(
+                "/dav/card/o/team/",
+                "Team",
+                "/dav/pal/o/",
+                READ_PRIVILEGES,
+                true,
+            );
+        });
+        let client = fake.client();
+        assert_eq!(
+            client.list_address_books("test-token").await.unwrap().len(),
+            2
+        );
+        // The share is revoked: the other account's home now answers 403, and
+        // the cached discovery still names it.
+        fake.with(|state| state.forbidden_prefix = Some("/dav/card/o/".to_owned()));
+        let books = client.list_address_books("test-token").await.unwrap();
+        assert_eq!(books.len(), 1, "{books:?}");
+        assert_eq!(books[0].href, "/dav/card/u/default/");
+        // The eviction makes the next call discover again; the server now
+        // advertises one home and nothing is skipped.
+        fake.with(|state| state.homes = vec!["/dav/card/u/".to_owned()]);
+        let before = fake.with(|state| state.requests.len());
+        let books = client.list_address_books("test-token").await.unwrap();
+        assert_eq!(books.len(), 1);
+        let propfinds = fake.with(|state| {
+            state.requests[before..]
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()
+        });
+        assert_eq!(propfinds, 3, "discovery, principal, one home");
+        // The caller's own home failing is still an error.
+        fake.with(|state| state.forbidden_prefix = Some("/dav/card/u/".to_owned()));
+        client.evict("test-token");
+        assert!(matches!(
+            client.list_address_books("test-token").await.unwrap_err(),
+            CardDavError::Forbidden
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_listing_the_server_truncates_is_refused_not_answered_as_complete() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            for n in 0..30 {
+                state.seed(
+                    &format!("/dav/card/u/default/{n:03}.vcf"),
+                    &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{n}\r\nFN:N {n}\r\nEND:VCARD\r\n"),
+                );
+            }
+            state.max_results = Some(20);
+        });
+        let client = fake.client();
+        let error = client
+            .list_contact_refs("test-token", "/dav/card/u/default/")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("truncated"), "{error}");
+        fake.with(|state| state.max_results = Some(30));
+        let listing = client
+            .list_contact_refs("test-token", "/dav/card/u/default/")
+            .await
+            .unwrap();
+        assert_eq!(listing.members.len(), 30);
     }
 
     #[tokio::test]

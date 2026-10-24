@@ -42,6 +42,8 @@ This project follows semantic versioning.
 - Two tool-schema descriptions were wrong: `version` on create and update
   said "omit to keep the stored one" where a create without it writes 3.0,
   and `given_name` was described as the family-name component.
+- `list_contacts` answered a listing Stalwart had cut at its `max-results`
+  as the complete book. It now refuses it, naming the cap.
 
 ### Changed
 

@@ -45,6 +45,8 @@ use crate::vcard::Version;
 
 const TOKEN_PREFIX: &str = "s1.";
 const MAX_TOKEN_CHARS: usize = 4096;
+/// Stalwart's token: `urn:stalwart:davsync:<change id in hex>[:<seq in hex>]`.
+const STALWART_TOKEN_PREFIX: &str = "urn:stalwart:davsync:";
 /// Longest server token this module will send back to the server. Stalwart's
 /// are about 30 characters.
 const MAX_SERVER_TOKEN_CHARS: usize = 256;
@@ -110,6 +112,13 @@ fn is_server_token(value: &str) -> bool {
 
 fn book_key(path: &str) -> &str {
     path.trim_end_matches('/')
+}
+
+/// The change id a Stalwart token names, when it is one. Another server's
+/// token is `None` and no ordering is assumed.
+fn stalwart_change_id(token: &str) -> Option<u64> {
+    let rest = token.strip_prefix(STALWART_TOKEN_PREFIX)?;
+    u64::from_str_radix(rest.split(':').next()?, 16).ok()
 }
 
 /// Refuse a token that names another book, before any request is made.
@@ -210,6 +219,40 @@ pub struct SyncOutput {
     pub missing: usize,
 }
 
+/// Refuse a report that cannot be paged: one the server truncated, and one
+/// whose token is older than the token it was asked about. A Stalwart token
+/// names a change id and the server answers any id as a delta since it, a
+/// future one included (an empty report under a current token), so a report
+/// behind its question means the server's state is behind the token: restored
+/// from a backup, or the token altered.
+fn check_report(report: &SyncReport, since: Option<&str>) -> Result<(), ErrorData> {
+    if report.truncated {
+        let message = if since.is_none() {
+            format!(
+                "the address book has more members than the server reports at once (its max-results), so it cannot be synced completely until it is smaller or the server's limit is raised; {RESYNC_GUIDANCE} then"
+            )
+        } else {
+            format!(
+                "too many changes since this sync_token for the server to report at once; {RESYNC_GUIDANCE}"
+            )
+        };
+        return Err(ErrorData::invalid_params(message, None));
+    }
+    if let (Some(asked), Some(answered)) = (
+        since.and_then(stalwart_change_id),
+        stalwart_change_id(&report.sync_token),
+    ) && answered < asked
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "the server's state is behind this sync_token (the server was restored, or the token was altered); {RESYNC_GUIDANCE}"
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 /// Report, cut, fetch. The token is checked against the book before any
 /// request; a truncated report is refused with resync guidance instead of
 /// being paged.
@@ -234,22 +277,30 @@ pub async fn sync_page(
         ),
         Some(state) => (Some(state.snapshot.clone()), None, None),
     };
+    // A pass starts by asking what the href is. Stalwart answers a
+    // `sync-collection` on a book the caller may not read, inside an account
+    // that shares another book with them, with an empty report and a token,
+    // which would read as "complete, nothing changed"; a `PROPFIND` on it is a
+    // 404. The same check turns a home or another collection into a clear
+    // refusal instead of a page of unfetchable members.
+    if after.is_none()
+        && !client
+            .is_addressbook(token, book_href)
+            .await
+            .map_err(map_carddav_err)?
+    {
+        return Err(ErrorData::invalid_params(
+            format!(
+                "{book_href} is not an address book this account can read; take hrefs from list_address_books"
+            ),
+            None,
+        ));
+    }
     let report = client
         .sync_collection(token, book_href, since.as_deref())
         .await
         .map_err(map_carddav_err)?;
-    if report.truncated {
-        let message = if since.is_none() {
-            format!(
-                "the address book has more members than the server reports in one sync response; enumerate it with list_contacts, or {RESYNC_GUIDANCE} once it is smaller"
-            )
-        } else {
-            format!(
-                "too many changes since this sync_token for the server to report at once; {RESYNC_GUIDANCE}"
-            )
-        };
-        return Err(ErrorData::invalid_params(message, None));
-    }
+    check_report(&report, since.as_deref())?;
     let snapshot = snapshot.unwrap_or_else(|| report.sync_token.clone());
     let page = page(&report, after.as_deref(), limit);
     let hrefs: Vec<String> = page
@@ -686,20 +737,21 @@ mod tests {
     async fn a_truncated_report_is_refused_with_resync_guidance_not_paged() {
         let fake = FakeStalwart::start(Version::V3, true).await;
         seed(&fake, BOOK, 0..30);
-        fake.with(|state| state.sync_max_results = Some(20));
+        fake.with(|state| state.max_results = Some(20));
         let client = fake.client();
         let error = sync_page(&client, TOKEN, BOOK, None, 100, None)
             .await
             .unwrap_err();
-        assert!(error.message.contains("list_contacts"), "{}", error.message);
-        fake.with(|state| state.sync_max_results = None);
+        assert!(error.message.contains("max-results"), "{}", error.message);
+        assert!(error.message.contains("without a sync_token"));
+        fake.with(|state| state.max_results = None);
         let mut mirror = BTreeMap::new();
         let token = run_pass(&fake, &mut mirror, None, 100, |_| {}).await;
         fake.with(|state| {
             for n in 0..25 {
                 state.seed(&format!("{BOOK}{n:03}.vcf"), &card(n));
             }
-            state.sync_max_results = Some(20);
+            state.max_results = Some(20);
         });
         let error = sync_page(&client, TOKEN, BOOK, Some(&token), 100, None)
             .await
@@ -710,6 +762,127 @@ mod tests {
             error.message
         );
         assert!(error.message.contains("without a sync_token"));
+    }
+
+    #[tokio::test]
+    async fn a_deletion_in_a_sibling_book_is_not_a_change_of_this_one() {
+        // Stalwart reports the account's deleted paths for every book in one
+        // book's report; the fake does the same.
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..3);
+        seed(&fake, OTHER_BOOK, 0..3);
+        let client = fake.client();
+        let mut mirror = BTreeMap::new();
+        let token = run_pass(&fake, &mut mirror, None, 100, |_| {}).await;
+        fake.with(|state| {
+            let gone = format!("{OTHER_BOOK}000.vcf");
+            state.cards.remove(&gone);
+            state.log_delete(&gone);
+        });
+        let report = client
+            .sync_collection(
+                TOKEN,
+                BOOK,
+                Some(&SyncToken::decode(&token).unwrap().snapshot),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            report.deleted,
+            Vec::<String>::new(),
+            "the sibling's tombstone is dropped"
+        );
+        let quiet = sync_page(&client, TOKEN, BOOK, Some(&token), 100, None)
+            .await
+            .unwrap();
+        assert!(quiet.complete, "{quiet:?}");
+        assert_eq!(quiet.changes, 0);
+        assert_eq!(quiet.deleted, Vec::<String>::new());
+        // A sibling's deletion beside a real change of this book changes
+        // nothing about the real change.
+        fake.with(|state| {
+            let gone = format!("{OTHER_BOOK}001.vcf");
+            state.cards.remove(&gone);
+            state.log_delete(&gone);
+            let mine = format!("{BOOK}001.vcf");
+            state.cards.remove(&mine);
+            state.log_delete(&mine);
+        });
+        let out = sync_page(&client, TOKEN, BOOK, Some(&quiet.sync_token), 100, None)
+            .await
+            .unwrap();
+        assert_eq!(out.deleted, vec![format!("{BOOK}001.vcf")]);
+        assert_eq!(out.changes, 1);
+        apply(&mut mirror, &out);
+        assert_eq!(mirror, server_state(&fake, BOOK));
+    }
+
+    #[tokio::test]
+    async fn a_token_ahead_of_the_servers_state_is_refused_not_answered_as_quiet() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..3);
+        let client = fake.client();
+        let mut mirror = BTreeMap::new();
+        let token = run_pass(&fake, &mut mirror, None, 100, |_| {}).await;
+        let mut ahead = SyncToken::decode(&token).unwrap();
+        ahead.snapshot = format!("{STALWART_TOKEN_PREFIX}ffffffff");
+        let error = sync_page(&client, TOKEN, BOOK, Some(&ahead.encode()), 100, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("behind this sync_token"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("without a sync_token"));
+        // The genuine token still works.
+        let quiet = sync_page(&client, TOKEN, BOOK, Some(&token), 100, None)
+            .await
+            .unwrap();
+        assert!(quiet.complete && quiet.changes == 0);
+    }
+
+    #[tokio::test]
+    async fn a_book_the_server_hides_is_refused_not_synced_as_empty() {
+        // An account that shares one book with the caller answers a
+        // sync-collection on its other books with an empty report and a
+        // token; a PROPFIND on them is a 404. The pass starts with the latter.
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..3);
+        seed(&fake, "/dav/card/o/private/", 0..3);
+        fake.with(|state| state.invisible_prefix = Some("/dav/card/o/private/".to_owned()));
+        let client = fake.client();
+        let report = client
+            .sync_collection(TOKEN, "/dav/card/o/private/", None)
+            .await
+            .unwrap();
+        assert!(report.members.is_empty(), "the server itself answers empty");
+        let error = sync_page(&client, TOKEN, "/dav/card/o/private/", None, 100, None)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("not found"), "{}", error.message);
+        assert_ne!(error.code.0, crate::audit::AUTH_EXPIRED_CODE);
+        // A home is a collection but not an address book: refused, not paged.
+        let error = sync_page(&client, TOKEN, "/dav/card/u/", None, 100, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("not an address book"),
+            "{}",
+            error.message
+        );
+        // Continuation pages do not probe again: one PROPFIND per pass.
+        seed(&fake, BOOK, 3..150);
+        let before = fake.with(|state| state.requests.len());
+        let mut mirror = BTreeMap::new();
+        let _ = run_pass(&fake, &mut mirror, None, 100, |_| {}).await;
+        let propfinds = fake.with(|state| {
+            state.requests[before..]
+                .iter()
+                .filter(|(m, _)| m == "PROPFIND")
+                .count()
+        });
+        assert_eq!(propfinds, 1);
     }
 
     #[tokio::test]
@@ -756,7 +929,11 @@ mod tests {
     #[tokio::test]
     async fn an_at_sign_in_the_book_href_names_the_book_the_server_spells_encoded() {
         let fake = FakeStalwart::start(Version::V3, true).await;
-        fake.with(|state| state.canonical_encoding = true);
+        fake.with(|state| {
+            state.canonical_encoding = true;
+            // The multiget spells hrefs differently from the report.
+            state.multiget_decoded_hrefs = true;
+        });
         let book = "/dav/card/julian@example.test/default/";
         seed(&fake, book, 0..3);
         let client = fake.client();

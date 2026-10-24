@@ -480,6 +480,36 @@ cargo test --all-features --locked
   are not shaped like Stalwart's, before any request is made; shape-valid but
   unknown server tokens still reach the server and are answered as initial
   (pinned by a test, documented, not fixable from here).
+- **Stalwart reports the account's deleted paths for every address book in
+  one book's `sync-collection` report.** `get()` in `propfind.rs` adds every
+  path `store().vanished(account_id, AddressBook, Since(id))` returns as a
+  404 response, unfiltered by the requested collection, while present members
+  are confined by `subtree_with_depth`. So a deletion in `Trusted Senders`
+  appears in a delta on `Contacts`. The client drops tombstones outside the
+  book; what the independent review caught (2026-10-24) was the first draft
+  counting them as "members outside the book" and refusing a *quiet* delta
+  with "the href does not name the book", a false message that would recur
+  until the requested book changed. Only a *present* member outside the book
+  says the href was wrong. The fake emulates the account-wide tombstones now;
+  it did not, and 232 tests were green either way.
+- **Stalwart answers a `sync-collection` on a book the caller may not read,
+  inside an account that shares another book with them, with an empty 207 and
+  a token**, not a 403: the account-level check passes, the per-collection
+  filter leaves nothing, and only a `PROPFIND` takes the empty-set 404 path.
+  Read as a sync result that is "complete, nothing changed, initial". Every
+  pass therefore begins with a `PROPFIND Depth: 0` of the href and refuses
+  anything that is not an address book the caller can see; a home answers the
+  same way instead of a page of members that multiget refuses. Read from the
+  source by the reviewer, to be confirmed on the live server during AC4.
+- **`max-results` (2000 by default) caps a `PROPFIND Depth: 1` listing too**,
+  with the same 507 for the collection; `list_contact_refs` took that response
+  as the collection's own and returned the cut listing as the whole book. It
+  refuses now. A book over the cap cannot be read completely by any tool here.
+- **A Stalwart token the parser can read is a delta since its id, whether or
+  not that state existed.** An id ahead of the server (restored from backup, or
+  altered) yields an empty report under a current token: "quiet" while the
+  mirror diverges. The wrapper refuses a report whose token id is below the id
+  it asked about. The unparseable case is different and is the pitfall below.
 - **A deleted member in a sync report is `<response><href/><status>404` with
   no `propstat`.** A parser keyed on `propstat` drops every tombstone and the
   mirror never deletes anything, with every page reading as success. The

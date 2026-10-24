@@ -192,6 +192,9 @@ pub struct WhoamiResult {
 /// shared with them.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct AddressBookSummary {
+    /// Last segment of `href`, for display. Not unique once shared books are
+    /// listed (another account's book may also be `default`); tools take
+    /// `href`.
     pub id: String,
     pub href: String,
     pub name: String,
