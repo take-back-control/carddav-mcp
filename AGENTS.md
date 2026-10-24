@@ -477,9 +477,12 @@ cargo test --all-features --locked
   A caller who passes garbage receives every card as "changed" and no
   tombstones, which looks like a successful delta. The wrapper refuses a
   token it did not issue, for another book, or whose embedded server tokens
-  are not shaped like Stalwart's, before any request is made; shape-valid but
-  unknown server tokens still reach the server and are answered as initial
-  (pinned by a test, documented, not fixable from here).
+  are not shaped like Stalwart's, before any request is made; a shape-valid
+  token Stalwart cannot parse (another server's URN) still reaches the server
+  and is answered as initial (pinned by a test, documented, not fixable from
+  here), while a parseable one with an unknown id is a delta since that id and
+  is refused when it is ahead of the server (the pitfall on `max-results`
+  below describes the cut; the one after it the behind-the-token refusal).
 - **Stalwart reports the account's deleted paths for every address book in
   one book's `sync-collection` report.** `get()` in `propfind.rs` adds every
   path `store().vanished(account_id, AddressBook, Since(id))` returns as a
@@ -509,7 +512,7 @@ cargo test --all-features --locked
   not that state existed.** An id ahead of the server (restored from backup, or
   altered) yields an empty report under a current token: "quiet" while the
   mirror diverges. The wrapper refuses a report whose token id is below the id
-  it asked about. The unparseable case is different and is the pitfall below.
+  it asked about. The unparseable case is different and is the pitfall above.
 - **A deleted member in a sync report is `<response><href/><status>404` with
   no `propstat`.** A parser keyed on `propstat` drops every tombstone and the
   mirror never deletes anything, with every page reading as success. The
