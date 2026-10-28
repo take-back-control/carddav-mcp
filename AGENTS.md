@@ -544,3 +544,9 @@ cargo test --all-features --locked
   signal, since there is no `valid-sync-token` refusal; the only defence
   would be an age limit on the wrapper's token, which is deliberately absent
   today and would have to be added together with the retention setting.
+
+- **Dependency qualification (2026-10-29):** a clean RustSec audit does not
+  mean the OSV/GHSA inventory is empty. Run both against the final lockfile;
+  the MCP transport, JWT and telemetry advisories can require newer API lines
+  even when `cargo audit` reports no vulnerability. Keep SHA-256 cache/audit
+  prefixes byte-identical, and compile on the pinned MSRV after upgrading.

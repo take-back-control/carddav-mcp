@@ -126,6 +126,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_hash_preserves_published_sha256_prefixes() {
+        // Cache/audit keys must remain byte-identical across digest crate upgrades.
+        assert_eq!(token_hash(""), "e3b0c44298fc1c14");
+        assert_eq!(token_hash("abc"), "ba7816bf8f01cfea");
+        assert_eq!(token_hash("Bearer ä水"), "00c334176f70902c");
+        assert_eq!(token_hash(&"a".repeat(64)), "ffe054fe7ae0cb6d");
+        assert_eq!(token_hash(&"a".repeat(65)), "635361c48bb9eab1");
+    }
+
+    #[test]
     fn token_hash_is_16_hex_chars() {
         let h = token_hash("any-bearer-string");
         assert_eq!(h.len(), 16);

@@ -2,6 +2,14 @@
 
 This project follows semantic versioning.
 
+## [Unreleased]
+
+### Security
+
+- Upgrade MCP transport, JWT validation, telemetry and SHA-256 dependencies
+  to releases fixing the outstanding OSV/GHSA advisories. Preserve existing
+  authentication configuration, contact semantics and token-hash output.
+
 ## [0.4.0] - 2026-10-24
 
 ### Added
