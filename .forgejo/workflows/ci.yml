@@ -77,7 +77,7 @@ jobs:
     permissions: { contents: read, packages: write }
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
-        with: { persist-credentials: false }
+        with: { fetch-depth: 0, persist-credentials: false }
       - name: Install buildctl
         env:
           BUILDKIT_VERSION: v0.30.0
@@ -126,6 +126,12 @@ jobs:
           echo "buildkitd at ${BUILDKIT_HOST}"
           CACHE_REF="forge.oddie.app/jlxq0/carddav-mcp:buildcache"
           LOCAL_TAG="carddav-mcp:ci-${GITHUB_SHA::8}"
+          VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            test "${GITHUB_REF#refs/tags/v}" = "$VERSION"
+            git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+            git merge-base --is-ancestor "${GITHUB_REF}^{commit}" origin/main
+          fi
           IMPORT_CACHE_ARG=(--import-cache "type=registry,ref=${CACHE_REF}")
           EXPORT_CACHE_ARG=()
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
@@ -138,6 +144,8 @@ jobs:
             --local context=. \
             --local dockerfile=. \
             --opt platform=linux/amd64 \
+            --opt "build-arg:APP_VERSION=${VERSION}" \
+            --opt "build-arg:VCS_REF=${GITHUB_SHA}" \
             "${IMPORT_CACHE_ARG[@]}" \
             "${EXPORT_CACHE_ARG[@]}" \
             --output "type=oci,dest=/tmp/carddav-mcp.oci.tar,name=${LOCAL_TAG}"
@@ -159,6 +167,8 @@ jobs:
               --local context=. \
               --local dockerfile=. \
               --opt platform=linux/amd64 \
+              --opt "build-arg:APP_VERSION=${VERSION}" \
+              --opt "build-arg:VCS_REF=${GITHUB_SHA}" \
               "${IMPORT_CACHE_ARG[@]}" \
               --opt attest:provenance=mode=max \
               --opt attest:sbom= \

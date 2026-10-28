@@ -550,3 +550,10 @@ cargo test --all-features --locked
   the MCP transport, JWT and telemetry advisories can require newer API lines
   even when `cargo audit` reports no vulnerability. Keep SHA-256 cache/audit
   prefixes byte-identical, and compile on the pinned MSRV after upgrading.
+
+- **Runtime qualification (2026-10-29):** the latest Debian 12 distroless
+  image can lag a fixed Debian security package. Inspect the actual package
+  versions, scan the exact finished image, and verify non-root read-only
+  startup plus ELF linkage before promoting a new base. Release tags must
+  match the manifest version and name a reviewed commit on main; retain the
+  immutable previous pin for a scoped rollback.

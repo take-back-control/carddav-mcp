@@ -4,11 +4,17 @@ This project follows semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-10-29
+
 ### Security
 
 - Upgrade MCP transport, JWT validation, telemetry and SHA-256 dependencies
   to releases fixing the outstanding OSV/GHSA advisories. Preserve existing
   authentication configuration, contact semantics and token-hash output.
+- Use the official Debian 13 non-root runtime containing patched OpenSSL;
+  remove the obsolete vulnerability exception and label exact release provenance.
+- Verify signed JWTs through real JWKS parsing for every supported algorithm
+  and reject invalid signatures, claims and disallowed algorithms.
 
 ## [0.4.0] - 2026-10-24
 
