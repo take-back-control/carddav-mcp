@@ -557,3 +557,12 @@ cargo test --all-features --locked
   startup plus ELF linkage before promoting a new base. Release tags must
   match the manifest version and name a reviewed commit on main; retain the
   immutable previous pin for a scoped rollback.
+
+- **Scanned artifact identity (2026-10-29):** a second build after scanning
+  does not prove that the published bytes passed the scan. Build the attested
+  OCI layout once and use `scripts/publish_oci.sh` to copy its full index by
+  digest. Do not select one platform or drop attestation manifests. Exercise
+  the copier against a disposable local registry with
+  `python3 scripts/test_publish_oci.py --layout /path/to/oci --digest sha256:...`;
+  this checks all blobs, SPDX/SLSA, same-digest replay and conflicting-tag
+  refusal. The helper assumes a single authorized release writer.

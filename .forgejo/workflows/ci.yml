@@ -112,6 +112,19 @@ jobs:
           rm -f "$SYFT_TARBALL" "$TRIVY_TARBALL"
           syft version
           trivy --version
+      - name: Install digest-preserving OCI copier
+        env:
+          REGCTL_VERSION: v0.11.7
+          REGCTL_SHA256: 3737fbbdd791e04e7a831640b681f3397a376498e80e2ad9b1b2d27296f239bc
+        run: |
+          set -euo pipefail
+          binary="$(mktemp)"
+          trap 'rm "$binary"' EXIT
+          curl --fail --location --silent --show-error -o "$binary" \
+            "https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64"
+          echo "${REGCTL_SHA256}  ${binary}" | sha256sum -c -
+          sudo install -m 0755 "$binary" /usr/local/bin/regctl
+          regctl version
       - name: Login to Forgejo registry
         if: github.event_name != 'pull_request'
         run: |
@@ -138,7 +151,7 @@ jobs:
             EXPORT_CACHE_ARG=(--export-cache "type=registry,ref=${CACHE_REF},mode=max")
           fi
 
-          # Produce a portable OCI archive first so scanning gates publication.
+          # Solve once, including attestations; scan and publish these exact bytes.
           buildctl build \
             --frontend dockerfile.v0 \
             --local context=. \
@@ -148,6 +161,9 @@ jobs:
             --opt "build-arg:VCS_REF=${GITHUB_SHA}" \
             "${IMPORT_CACHE_ARG[@]}" \
             "${EXPORT_CACHE_ARG[@]}" \
+            --opt attest:provenance=mode=max \
+            --opt attest:sbom= \
+            --metadata-file /tmp/carddav-mcp-build-metadata.json \
             --output "type=oci,dest=/tmp/carddav-mcp.oci.tar,name=${LOCAL_TAG}"
 
           mkdir -p /tmp/carddav-mcp.oci
@@ -160,20 +176,7 @@ jobs:
           test -s carddav-mcp.cdx.json
 
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            V="${GITHUB_REF#refs/tags/}"
-            TAGS="forge.oddie.app/jlxq0/carddav-mcp:${V},forge.oddie.app/jlxq0/carddav-mcp:latest"
-            buildctl build \
-              --frontend dockerfile.v0 \
-              --local context=. \
-              --local dockerfile=. \
-              --opt platform=linux/amd64 \
-              --opt "build-arg:APP_VERSION=${VERSION}" \
-              --opt "build-arg:VCS_REF=${GITHUB_SHA}" \
-              "${IMPORT_CACHE_ARG[@]}" \
-              --opt attest:provenance=mode=max \
-              --opt attest:sbom= \
-              --metadata-file /tmp/carddav-mcp-build-metadata.json \
-              --output "type=image,\"name=${TAGS}\",push=true"
-            jq -e -r '."containerimage.digest"' \
-              /tmp/carddav-mcp-build-metadata.json
+            DIGEST="$(jq -e -r '."containerimage.digest"' /tmp/carddav-mcp-build-metadata.json)"
+            bash scripts/publish_oci.sh /tmp/carddav-mcp.oci "$DIGEST" \
+              forge.oddie.app/jlxq0/carddav-mcp "${GITHUB_REF#refs/tags/}"
           fi
