@@ -1,6 +1,6 @@
 [package]
 name = "carddav-mcp"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.93"
 description = "Remote MCP server exposing Stalwart CardDAV address books over streamable HTTP"
@@ -23,12 +23,12 @@ tower-http = { version = "0.6", features = ["limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # OpenTelemetry tracing export. Active only when OTEL_EXPORTER_OTLP_ENDPOINT
-# is set. Version skew is real: tracing-opentelemetry 0.32 <-> opentelemetry
-# 0.31 — do not bump independently.
-tracing-opentelemetry = "0.32"
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", default-features = false, features = ["grpc-tonic", "trace"] }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+# is set. Version skew is real: tracing-opentelemetry 0.33 <-> opentelemetry
+# 0.32 — do not bump independently.
+tracing-opentelemetry = "0.33"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = { version = "0.32.1", features = ["rt-tokio"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 anyhow = "1.0"
@@ -43,19 +43,19 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # localtime and oldtime surface.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # SHA-256 of access tokens for cache keys — never store the raw token as a key.
-sha2 = "0.10"
+sha2 = "0.11.1"
 # Constant-time scheme comparison in the bearer extractor.
 subtle = "2.6"
 # Random opaque OAuth proxy state + vCard UID generation.
 rand = "0.8"
 # Logto access-token validation: RS256 JWT signature + aud/exp checks against
 # the JWKS published at {authorization_server}/jwks.
-jsonwebtoken = "9.3"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs"] }
 # Official MCP Rust SDK. `transport-streamable-http-server` enables the
 # session manager + http transport we mount via `Router::nest_service`.
 # rmcp re-exports `schemars` (1.x) — we use `rmcp::schemars`, never a
 # separately-versioned schemars dep.
-rmcp = { version = "1.7", features = ["transport-streamable-http-server"] }
+rmcp = { version = "2.1", features = ["transport-streamable-http-server"] }
 # `futures` is transitive via rmcp; listed so session.rs can name `Stream`.
 futures = { version = "0.3", default-features = false }
 # Hex-encode token-hash cache keys + audit hashes.

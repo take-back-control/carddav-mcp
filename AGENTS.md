@@ -544,3 +544,25 @@ cargo test --all-features --locked
   signal, since there is no `valid-sync-token` refusal; the only defence
   would be an age limit on the wrapper's token, which is deliberately absent
   today and would have to be added together with the retention setting.
+
+- **Dependency qualification (2026-10-29):** a clean RustSec audit does not
+  mean the OSV/GHSA inventory is empty. Run both against the final lockfile;
+  the MCP transport, JWT and telemetry advisories can require newer API lines
+  even when `cargo audit` reports no vulnerability. Keep SHA-256 cache/audit
+  prefixes byte-identical, and compile on the pinned MSRV after upgrading.
+
+- **Runtime qualification (2026-10-29):** the latest Debian 12 distroless
+  image can lag a fixed Debian security package. Inspect the actual package
+  versions, scan the exact finished image, and verify non-root read-only
+  startup plus ELF linkage before promoting a new base. Release tags must
+  match the manifest version and name a reviewed commit on main; retain the
+  immutable previous pin for a scoped rollback.
+
+- **Scanned artifact identity (2026-10-29):** a second build after scanning
+  does not prove that the published bytes passed the scan. Build the attested
+  OCI layout once and use `scripts/publish_oci.sh` to copy its full index by
+  digest. Do not select one platform or drop attestation manifests. Exercise
+  the copier against a disposable local registry with
+  `python3 scripts/test_publish_oci.py --layout /path/to/oci --digest sha256:...`;
+  this checks all blobs, SPDX/SLSA, same-digest replay and conflicting-tag
+  refusal. The helper assumes a single authorized release writer.

@@ -384,6 +384,63 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn signed_jwks_tokens_preserve_algorithm_and_claim_validation() {
+        // Signed independently with Python cryptography. No private key or real
+        // credential is stored. Exercise HTTP JWKS parsing and the full verifier,
+        // including each supported asymmetric algorithm, rather than cache helpers.
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/logto_jwks.json")).unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/jwks"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&fixtures["jwks"]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut client = LogtoValidationClient::new(
+            "https://issuer.example.test/oidc",
+            vec!["https://resource.example.test/mcp".into()],
+        )
+        .unwrap();
+        // Keep the signed issuer fixed while using an ephemeral loopback port for
+        // the real JWKS fetch. All other production validation settings are intact.
+        client.jwks_url = format!("{}/jwks", server.uri());
+        for case in fixtures["accepted"].as_array().unwrap() {
+            let token = fixture_token(case);
+            let identity = client.validate_token(&token).await.unwrap();
+            assert!(identity.is_some(), "accepted fixture: {}", case["name"]);
+            let identity = identity.unwrap();
+            assert_eq!(identity.user_id, "synthetic-user");
+            assert_eq!(identity.email.as_deref(), Some("synthetic@example.test"));
+            assert_eq!(identity.name.as_deref(), Some("Synthetic User"));
+            assert_eq!(identity.exp, Some(4_102_444_800));
+            client.drop_token(&token);
+            assert!(client.validate_token(&token).await.unwrap().is_some());
+        }
+        for case in fixtures["rejected"].as_array().unwrap() {
+            assert!(
+                client
+                    .validate_token(&fixture_token(case))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "rejected fixture: {}",
+                case["name"]
+            );
+        }
+    }
+
+    fn fixture_token(case: &serde_json::Value) -> String {
+        let parts = case["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 3);
+        parts
+            .iter()
+            .map(|part| part.as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
     #[test]
     fn aud_single_and_multi_membership() {
         assert!(AudField::Single("https://x".into()).matches("https://x"));

@@ -1,11 +1,15 @@
 # syntax=docker/dockerfile:1.7
 
-# Multi-stage build -> distroless runtime. carddav-mcp is stateless and uses
-# pure-Rust HTTPS/XML dependencies only.
+# Multi-stage build -> distroless runtime. CMake builds the JWT verifier's
+# vendored AWS-LC backend; HTTPS still uses rustls, without dynamic OpenSSL.
 ARG RUST_VERSION=1.93
 FROM rust:${RUST_VERSION}-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 AS builder
 
 WORKDIR /build
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends cmake && \
+    rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock* ./
 RUN mkdir src && \
@@ -17,7 +21,17 @@ COPY src ./src
 RUN cargo build --release --locked && \
     ! ldd target/release/carddav-mcp | grep -E 'libssl|libcrypto'
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
+# The current Debian 12 distroless tag still contains vulnerable OpenSSL.
+# Debian 13 supplies the fixed package; final-image scanning remains mandatory.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+
+ARG APP_VERSION=0.0.0-dev
+ARG VCS_REF=unknown
+LABEL org.opencontainers.image.title="carddav-mcp" \
+      org.opencontainers.image.source="https://forge.oddie.app/jlxq0/carddav-mcp" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}"
 
 WORKDIR /app
 COPY --from=builder /build/target/release/carddav-mcp /app/carddav-mcp
