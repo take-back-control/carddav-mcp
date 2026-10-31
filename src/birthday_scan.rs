@@ -1,0 +1,528 @@
+//! Read every card's birthday fields from one address book, in bounded
+//! requests.
+//!
+//! `upcoming_birthdays` has to look at every card, and it used to ask for
+//! every card's whole body in one `addressbook-query`. A book with photos is
+//! megabytes: Julian's `Contacts` (366 cards) crossed the 8 MiB response cap
+//! and the tool answered every call with "`CardDAV` response exceeds the
+//! configured size cap", measured 2026-10-31 on `v0.4.1`. Nothing in the
+//! answer needs a photo.
+//!
+//! So the scan lists the book first (`PROPFIND Depth: 1`, hrefs and `ETag`s
+//! only, the same listing `list_contacts` pages from), then fetches the
+//! members `SCAN_PAGE` at a time with `addressbook-multiget` and a partial
+//! `address-data` naming only [`BIRTHDAY_PROPERTIES`] (RFC 6352 §10.4.2).
+//! Each response is bounded by the page size times a few hundred bytes, the
+//! listing by the server's `max-results`, and neither by the book's photos.
+//!
+//! **There is no fallback to whole cards.** A server that ignores the `prop`
+//! list sends whole cards a page at a time; a page that then exceeds the cap
+//! fails the call with the cap's error rather than retrying a larger or
+//! unrestricted request. A listing the server truncated is refused as it is
+//! for `list_contacts`, since a birthday list over part of a book reads as
+//! complete.
+
+use chrono::NaiveDate;
+
+use crate::birthday::{self, Birthday};
+use crate::carddav_client::{CardDavClient, CardDavError};
+use crate::vcard::{VCard, Version, typed};
+
+/// The properties a birthday answer is built from: the date, the names it
+/// is reported under, and the card's identity. `VERSION` is named so the
+/// partial card parses; Stalwart writes it only when the stored card has
+/// one, so [`ensure_version`] supplies it otherwise.
+pub const BIRTHDAY_PROPERTIES: &[&str] = &["VERSION", "UID", "FN", "N", "BDAY"];
+
+/// Members fetched per `addressbook-multiget`. Small enough that a page of
+/// partial cards is a few tens of kilobytes, and that a server ignoring the
+/// `prop` list still has to send unusually large cards to cross the cap.
+pub const SCAN_PAGE: usize = 50;
+
+/// The version the partial cards are requested in. Either would do: the
+/// date parser reads both forms, and Apple's `X-APPLE-OMIT-YEAR` parameter
+/// travels as a parameter of `BDAY` in both.
+const SCAN_VERSION: Version = Version::V3;
+
+/// A card whose birthday falls inside the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub href: String,
+    pub uid: Option<String>,
+    pub full_name: Option<String>,
+    pub birthday: Birthday,
+    pub days_until: u32,
+}
+
+/// What a scan saw, accumulated over every book scanned.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub found: Vec<Found>,
+    /// Cards read, with or without a `BDAY`.
+    pub scanned: usize,
+    /// Cards with a `BDAY` that is not a date.
+    pub unparseable_birthdays: usize,
+    /// Cards the server returned that do not parse as a vCard.
+    pub unparseable_cards: usize,
+}
+
+/// Scan one book into `scan`: list it, then read its members' birthday
+/// fields a page at a time.
+pub async fn scan_book(
+    client: &CardDavClient,
+    token: &str,
+    book_href: &str,
+    today: NaiveDate,
+    days: u32,
+    scan: &mut Scan,
+) -> Result<(), CardDavError> {
+    let listing = client.list_contact_refs(token, book_href).await?;
+    let mut hrefs: Vec<String> = listing.members.into_iter().map(|r| r.href).collect();
+    hrefs.sort();
+    hrefs.dedup();
+    for page in hrefs.chunks(SCAN_PAGE) {
+        let wanted: Vec<String> = page
+            .iter()
+            .filter_map(|href| client.href_path(href).ok())
+            .collect();
+        let mut contacts = client
+            .multiget_contact_properties(token, book_href, page, BIRTHDAY_PROPERTIES, SCAN_VERSION)
+            .await?;
+        // Only what was asked for, once each: a server that answers for an
+        // href it was not asked about is not reporting a member of this page.
+        contacts.retain(|contact| {
+            client
+                .href_path(&contact.href)
+                .is_ok_and(|path| wanted.contains(&path))
+        });
+        contacts.sort_by(|a, b| a.href.cmp(&b.href));
+        contacts.dedup_by(|a, b| a.href == b.href);
+        for contact in contacts {
+            scan.scanned += 1;
+            let Ok(card) = VCard::parse(&ensure_version(&contact.vcard)) else {
+                scan.unparseable_cards += 1;
+                continue;
+            };
+            let Some(property) = card.find("BDAY") else {
+                continue;
+            };
+            let Some(bday) = birthday::parse_property(property) else {
+                scan.unparseable_birthdays += 1;
+                continue;
+            };
+            // The window decision lives in `birthday::within_window` and is
+            // made nowhere else.
+            let Some(days_until) = birthday::within_window(&bday, today, days) else {
+                continue;
+            };
+            scan.found.push(Found {
+                href: contact.href,
+                uid: card.text("UID"),
+                full_name: display_name(&card),
+                birthday: bday,
+                days_until,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `FN`, or the given and family names from `N` when `FN` is absent or
+/// empty: a card without `FN` is invalid but exists, and its birthday is
+/// still a birthday.
+fn display_name(card: &VCard) -> Option<String> {
+    let view = typed::view(card);
+    view.full_name
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            let joined = [view.given_name, view.family_name]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then_some(joined)
+        })
+}
+
+/// The partial card with a `VERSION` line, inserted after `BEGIN:VCARD` when
+/// the server wrote none. The value is the version the request asked for,
+/// which is the version the server rendered in.
+fn ensure_version(vcard: &str) -> String {
+    let has_version = vcard.lines().any(|line| {
+        line.split([':', ';'])
+            .next()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("VERSION"))
+    });
+    if has_version {
+        return vcard.to_owned();
+    }
+    let mut out = String::with_capacity(vcard.len() + 16);
+    let mut inserted = false;
+    for line in vcard.split_inclusive('\n') {
+        out.push_str(line);
+        if !inserted && line.trim().eq_ignore_ascii_case("BEGIN:VCARD") {
+            if !line.ends_with('\n') {
+                out.push_str("\r\n");
+            }
+            out.push_str("VERSION:");
+            out.push_str(SCAN_VERSION.as_str());
+            out.push_str("\r\n");
+            inserted = true;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_DAV_MAX_RESPONSE_BYTES;
+    use crate::fake_stalwart::FakeStalwart;
+    use std::fmt::Write as _;
+
+    const TOKEN: &str = "token";
+    const BOOK: &str = "/dav/card/u/default/";
+
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
+    /// A client with the cap the deployment runs with, not a test-sized one.
+    fn deployed_client(fake: &FakeStalwart) -> CardDavClient {
+        CardDavClient::new(&fake.server.uri(), None, DEFAULT_DAV_MAX_RESPONSE_BYTES).unwrap()
+    }
+
+    /// A base64 `PHOTO` of `bytes` characters, folded the way Apple folds.
+    fn photo(bytes: usize) -> String {
+        let mut line = String::from("PHOTO;ENCODING=b;TYPE=JPEG:");
+        line.push_str(&"QUJD".repeat(bytes / 4));
+        line
+    }
+
+    fn card(uid: &str, name: &str, bday: Option<&str>, photo_bytes: usize) -> String {
+        let mut text = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nFN:{name}\r\nN:{name};;;;\r\nEMAIL:{uid}@kanjo.sg\r\n"
+        );
+        if let Some(bday) = bday {
+            let _ = write!(text, "BDAY:{bday}\r\n");
+        }
+        if photo_bytes > 0 {
+            let _ = write!(text, "{}\r\n", photo(photo_bytes));
+        }
+        text.push_str("END:VCARD\r\n");
+        text
+    }
+
+    async fn book_of_photos(count: usize, photo_bytes: usize) -> FakeStalwart {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            for i in 0..count {
+                // Offsets 0..count days from 2026-10-31, wrapping weekly so
+                // a 30-day window has a known number of matches.
+                let date =
+                    day(1980, 10, 31) + chrono::Duration::days(i64::try_from(i % 60).unwrap());
+                state.seed(
+                    &format!("{BOOK}c{i:04}.vcf"),
+                    &card(
+                        &format!("c{i:04}"),
+                        &format!("Person {i:04}"),
+                        Some(&date.format("%Y-%m-%d").to_string()),
+                        photo_bytes,
+                    ),
+                );
+            }
+        });
+        fake
+    }
+
+    /// The regression: a book whose photos put it over the deployed 8 MiB
+    /// cap. The whole-card query the tool used to make fails on it with the
+    /// cap's error, which is what every live call answered on `v0.4.1`; the
+    /// scan answers, from partial cards that carry no photo.
+    ///
+    /// 60 cards with 200 KB photos is 12 MB in all and 10 MB per
+    /// `SCAN_PAGE` of whole cards, so this fails both for a scan that asks
+    /// for the whole book and for one that pages whole cards: only the
+    /// partial `address-data` passes.
+    #[tokio::test]
+    async fn a_book_of_photos_over_the_response_cap_still_answers() {
+        let fake = book_of_photos(60, 200_000).await;
+        let client = deployed_client(&fake);
+
+        // Before: the whole-card query over the book.
+        let before = client.list_contacts(TOKEN, BOOK, None).await;
+        assert!(
+            matches!(before, Err(CardDavError::TooLarge)),
+            "the fixture must reproduce the live failure, got {before:?}"
+        );
+
+        let mut scan = Scan::default();
+        scan_book(&client, TOKEN, BOOK, day(2026, 10, 31), 30, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!(scan.scanned, 60);
+        // Offsets 0..=30 of 0..60: 31 cards.
+        assert_eq!(scan.found.len(), 31);
+        assert_eq!(scan.unparseable_birthdays, 0);
+        assert_eq!(scan.unparseable_cards, 0);
+        let today = scan.found.iter().find(|f| f.days_until == 0).unwrap();
+        assert_eq!(today.full_name.as_deref(), Some("Person 0000"));
+        assert_eq!(today.uid.as_deref(), Some("c0000"));
+        assert_eq!(today.birthday.year, Some(1980));
+
+        // Every card request named only the birthday fields; no request
+        // asked for whole cards after the listing.
+        let reports = fake.with(|state| state.reports.clone());
+        let multigets: Vec<&String> = reports
+            .iter()
+            .filter(|body| body.contains("addressbook-multiget"))
+            .collect();
+        assert_eq!(multigets.len(), 2, "60 cards are two pages of {SCAN_PAGE}");
+        for body in &multigets {
+            for name in BIRTHDAY_PROPERTIES {
+                assert!(body.contains(&format!(r#"<card:prop name="{name}"/>"#)));
+            }
+            assert!(!body.contains("PHOTO"));
+        }
+        // The one whole-card query above is the "before"; the scan made none.
+        assert_eq!(
+            reports
+                .iter()
+                .filter(|body| body.contains("addressbook-query"))
+                .count(),
+            1
+        );
+    }
+
+    /// A server that ignores the `prop` list sends whole cards; the scan
+    /// does not fall back to anything larger, and a page over the cap fails
+    /// with the cap's error rather than a partial answer.
+    #[tokio::test]
+    async fn a_server_ignoring_the_prop_list_fails_on_the_cap_and_does_not_fall_back() {
+        let fake = book_of_photos(60, 200_000).await;
+        fake.with(|state| state.ignores_partial = true);
+        let client = deployed_client(&fake);
+        let mut scan = Scan::default();
+        let result = scan_book(&client, TOKEN, BOOK, day(2026, 10, 31), 30, &mut scan).await;
+        assert!(matches!(result, Err(CardDavError::TooLarge)), "{result:?}");
+        let reports = fake.with(|state| state.reports.clone());
+        assert_eq!(reports.len(), 1, "one page tried, nothing retried");
+        assert!(
+            reports
+                .iter()
+                .all(|body| !body.contains("addressbook-query"))
+        );
+
+        // Small cards from the same server answer correctly, whole or not.
+        let fake = book_of_photos(3, 0).await;
+        fake.with(|state| state.ignores_partial = true);
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            1,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 3);
+        assert_eq!(scan.found.len(), 2);
+    }
+
+    /// Missing, malformed and Apple-style birthdays, and a card that names
+    /// itself only in `N`.
+    #[tokio::test]
+    async fn missing_and_malformed_birthdays_are_counted_not_fatal() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.seed(&format!("{BOOK}a.vcf"), &card("a", "No Birthday", None, 0));
+            state.seed(
+                &format!("{BOOK}b.vcf"),
+                &card("b", "Free Text", Some("circa 1984"), 0),
+            );
+            state.seed(
+                &format!("{BOOK}c.vcf"),
+                &card("c", "Month Thirteen", Some("--13-01"), 0),
+            );
+            state.seed(
+                &format!("{BOOK}d.vcf"),
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:d\r\nFN:Apple Omit\r\nBDAY;X-APPLE-OMIT-YEAR=1604:1604-11-02\r\nEND:VCARD\r\n",
+            );
+            state.seed(
+                &format!("{BOOK}e.vcf"),
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:e\r\nN:Tan;Mei Ling;;;\r\nBDAY:1990-11-01\r\nEND:VCARD\r\n",
+            );
+            state.seed(
+                &format!("{BOOK}f.vcf"),
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:f\r\nFN:Text Value\r\nBDAY;VALUE=text:19961101\r\nEND:VCARD\r\n",
+            );
+        });
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            7,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 6);
+        assert_eq!(scan.unparseable_birthdays, 3);
+        assert_eq!(scan.unparseable_cards, 0);
+        let mut found: Vec<(Option<String>, u32, Option<i32>)> = scan
+            .found
+            .iter()
+            .map(|f| (f.full_name.clone(), f.days_until, f.birthday.year))
+            .collect();
+        found.sort_by_key(|f| f.1);
+        assert_eq!(
+            found,
+            vec![
+                (Some("Mei Ling Tan".to_owned()), 1, Some(1990)),
+                // The Apple marker reads as no year, not as 1604.
+                (Some("Apple Omit".to_owned()), 2, None),
+            ]
+        );
+    }
+
+    /// Stalwart writes `VERSION` in a partial card only from the stored
+    /// entry; a card without one still parses.
+    #[tokio::test]
+    async fn a_partial_card_without_version_still_parses() {
+        let fake = book_of_photos(2, 0).await;
+        fake.with(|state| state.partial_omits_version = true);
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            0,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 2);
+        assert_eq!(scan.unparseable_cards, 0);
+        assert_eq!(scan.found.len(), 1);
+        assert_eq!(
+            ensure_version("BEGIN:VCARD\nFN:x\nEND:VCARD\n"),
+            "BEGIN:VCARD\nVERSION:3.0\r\nFN:x\nEND:VCARD\n"
+        );
+    }
+
+    /// Paging edges: an empty book makes no card request, a book of
+    /// exactly one page makes one, one more card makes two, and every card
+    /// is read exactly once.
+    #[tokio::test]
+    async fn pages_cover_every_card_once_at_the_page_boundaries() {
+        for (count, pages) in [(0, 0), (1, 1), (SCAN_PAGE, 1), (SCAN_PAGE + 1, 2)] {
+            let fake = book_of_photos(count, 0).await;
+            let mut scan = Scan::default();
+            scan_book(
+                &deployed_client(&fake),
+                TOKEN,
+                BOOK,
+                day(2026, 10, 31),
+                366,
+                &mut scan,
+            )
+            .await
+            .unwrap();
+            assert_eq!(scan.scanned, count, "{count} cards");
+            assert_eq!(scan.found.len(), count, "{count} cards, 366-day window");
+            let mut hrefs: Vec<&String> = scan.found.iter().map(|f| &f.href).collect();
+            hrefs.dedup();
+            assert_eq!(hrefs.len(), count);
+            let multigets = fake.with(|state| {
+                state
+                    .reports
+                    .iter()
+                    .filter(|body| body.contains("addressbook-multiget"))
+                    .count()
+            });
+            assert_eq!(multigets, pages, "{count} cards");
+        }
+    }
+
+    /// A card deleted between the listing and its page is absent, not an
+    /// error; a listing the server truncated is refused rather than read as
+    /// the whole book.
+    #[tokio::test]
+    async fn a_vanished_card_is_skipped_and_a_truncated_listing_is_refused() {
+        let fake = book_of_photos(3, 0).await;
+        fake.with(|state| state.vanish_after_propfind = Some(format!("{BOOK}c0001.vcf")));
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            366,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 2);
+
+        let fake = book_of_photos(3, 0).await;
+        fake.with(|state| state.max_results = Some(2));
+        let mut scan = Scan::default();
+        let result = scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            366,
+            &mut scan,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(CardDavError::InvalidData(_))),
+            "{result:?}"
+        );
+        assert_eq!(scan.scanned, 0);
+    }
+
+    /// The date edges through the scan rather than beside it: a window that
+    /// crosses the new year, and 29 February in a common year.
+    #[tokio::test]
+    async fn the_window_crosses_the_year_and_a_leap_day_lands_on_the_first_of_march() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        fake.with(|state| {
+            state.seed(
+                &format!("{BOOK}y.vcf"),
+                &card("y", "New Year", Some("--01-03"), 0),
+            );
+            state.seed(
+                &format!("{BOOK}l.vcf"),
+                &card("l", "Leap", Some("1996-02-29"), 0),
+            );
+            state.seed(
+                &format!("{BOOK}p.vcf"),
+                &card("p", "Past", Some("--12-27"), 0),
+            );
+        });
+        let client = deployed_client(&fake);
+        let mut scan = Scan::default();
+        scan_book(&client, TOKEN, BOOK, day(2026, 12, 28), 6, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!(scan.found.len(), 1);
+        assert_eq!(scan.found[0].days_until, 6);
+        assert_eq!(scan.found[0].full_name.as_deref(), Some("New Year"));
+
+        let mut scan = Scan::default();
+        scan_book(&client, TOKEN, BOOK, day(2027, 2, 28), 1, &mut scan)
+            .await
+            .unwrap();
+        assert_eq!(scan.found.len(), 1);
+        assert_eq!(scan.found[0].full_name.as_deref(), Some("Leap"));
+        assert_eq!(scan.found[0].days_until, 1);
+    }
+}

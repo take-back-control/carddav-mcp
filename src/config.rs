@@ -63,7 +63,7 @@ const ENV_STALWART_AUDIENCE: &str = "CARDDAV_MCP_STALWART_AUDIENCE";
 
 const DEFAULT_RATE_LIMIT_READS: u32 = 60;
 const DEFAULT_RATE_LIMIT_WRITES: u32 = 30;
-const DEFAULT_DAV_MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_DAV_MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 /// Length of the trusted proxy chain in front of this pod, measured
 /// 2026-08-27: **client -> Caddy edge -> Cilium gateway -> pod**, so the pod
 /// receives two `X-Forwarded-For` entries and the client is the leftmost.

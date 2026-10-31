@@ -7,6 +7,7 @@
 mod audit;
 mod auth;
 mod birthday;
+mod birthday_scan;
 mod carddav_client;
 mod config;
 mod contact_page;

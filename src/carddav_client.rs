@@ -112,6 +112,34 @@ fn multiget_body(hrefs: &[String], version: Option<Version>) -> String {
     body
 }
 
+/// RFC 6352 §10.4.2 partial `address-data`: each named member rendered as
+/// `version` carrying only the properties in `properties`. Stalwart honours
+/// the `prop` list (`serialize_vcard_with_props` in `crates/dav/src/card/
+/// query.rs`), so a card's `PHOTO` and every other property not named never
+/// travels. Parameters of a named property do (`X-APPLE-OMIT-YEAR` on
+/// `BDAY` is one), because `novalue` is never sent.
+fn partial_multiget_body(hrefs: &[String], properties: &[&str], version: Version) -> String {
+    let mut body = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<card:addressbook-multiget xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
+  <d:prop><d:getetag/><card:address-data content-type="text/vcard" version="{version}">"#
+    );
+    for property in properties {
+        body.push_str(r#"<card:prop name=""#);
+        body.push_str(&escape_xml(property));
+        body.push_str(r#""/>"#);
+    }
+    body.push_str("</card:address-data></d:prop>\n");
+    for href in hrefs {
+        body.push_str("  <d:href>");
+        body.push_str(&escape_xml(href));
+        body.push_str("</d:href>\n");
+    }
+    body.push_str("</card:addressbook-multiget>");
+    body
+}
+
+#[cfg(test)]
 fn list_contacts_body(version: Option<Version>) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -582,8 +610,14 @@ impl CardDavClient {
         })
     }
 
-    /// List every card in an address book, rendered in `version` when one is
-    /// given (see [`address_data_element`]).
+    /// List every card in an address book, whole, in one response, rendered
+    /// in `version` when one is given (see [`address_data_element`]).
+    ///
+    /// Tests only. It is the request `upcoming_birthdays` made until
+    /// `v0.4.1`, kept to reproduce that failure: one book with photos
+    /// exceeds the response cap, so no production path may ask for a
+    /// whole book of whole cards (`birthday_scan`, `contact_page`).
+    #[cfg(test)]
     pub async fn list_contacts(
         &self,
         token: &str,
@@ -685,6 +719,33 @@ impl CardDavClient {
         }
         self.query_contacts(token, addressbook_href, &multiget_body(hrefs, version))
             .await
+    }
+
+    /// Fetch the named members of an address book carrying only
+    /// `properties`, rendered as `version` (see [`partial_multiget_body`]).
+    /// For a scan that needs a few fields of every card: the full bodies of
+    /// a book with photos exceed the response cap long before the book is
+    /// large.
+    pub async fn multiget_contact_properties(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        hrefs: &[String],
+        properties: &[&str],
+        version: Version,
+    ) -> Result<Vec<DavContact>, CardDavError> {
+        if hrefs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for href in hrefs {
+            self.resolve_href(href)?;
+        }
+        self.query_contacts(
+            token,
+            addressbook_href,
+            &partial_multiget_body(hrefs, properties, version),
+        )
+        .await
     }
 
     /// Search an address book, rendering matches in `version` when one is

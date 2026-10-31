@@ -21,6 +21,7 @@ use tracing::{Instrument as _, Span};
 use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
+use crate::birthday_scan;
 use crate::carddav_client::{CardDavClient, DavContact, Rights};
 use crate::contact_page;
 use crate::contact_sync;
@@ -683,49 +684,38 @@ impl CardDavMcpService {
                     .collect()
             };
 
-            let mut birthdays = Vec::new();
-            let mut scanned = 0usize;
-            let mut unparseable = 0usize;
-            let mut unparseable_cards = 0usize;
+            // Birthday fields only, a page at a time: whole cards with
+            // photos exceed the response cap (see `birthday_scan`).
+            let mut scan = birthday_scan::Scan::default();
             for href in hrefs {
-                let contacts = self
-                    .carddav
-                    .list_contacts(&token.0, &href, None)
-                    .await
-                    .map_err(map_carddav_err)?;
-                for contact in contacts {
-                    scanned += 1;
-                    let Ok(card) = VCard::parse(&contact.vcard) else {
-                        unparseable_cards += 1;
-                        continue;
-                    };
-                    let Some(property) = card.find("BDAY") else {
-                        continue;
-                    };
-                    let Some(bday) = birthday::parse_property(property) else {
-                        unparseable += 1;
-                        continue;
-                    };
-                    // The window decision lives in `birthday::within_window`
-                    // and is made nowhere else, so the fixture that pins it is
-                    // pinning this call rather than a copy of it.
-                    let Some(days_until) = birthday::within_window(&bday, today, params.days)
-                    else {
-                        continue;
-                    };
-                    let next = today + chrono::Duration::days(i64::from(days_until));
-                    birthdays.push(UpcomingBirthday {
-                        href: contact.href,
-                        uid: card.text("UID"),
-                        full_name: card.text("FN"),
-                        month_day: format!("{:02}-{:02}", bday.month, bday.day),
-                        birthday: bday.raw.clone(),
-                        days_until,
-                        next_occurrence: next.format("%Y-%m-%d").to_string(),
-                        turning: birthday::turning(&bday, today),
-                    });
-                }
+                birthday_scan::scan_book(
+                    &self.carddav,
+                    &token.0,
+                    &href,
+                    today,
+                    params.days,
+                    &mut scan,
+                )
+                .await
+                .map_err(map_carddav_err)?;
             }
+            let mut birthdays: Vec<UpcomingBirthday> = scan
+                .found
+                .into_iter()
+                .map(|found| {
+                    let next = today + chrono::Duration::days(i64::from(found.days_until));
+                    UpcomingBirthday {
+                        href: found.href,
+                        uid: found.uid,
+                        full_name: found.full_name,
+                        month_day: format!("{:02}-{:02}", found.birthday.month, found.birthday.day),
+                        birthday: found.birthday.raw.clone(),
+                        days_until: found.days_until,
+                        next_occurrence: next.format("%Y-%m-%d").to_string(),
+                        turning: birthday::turning(&found.birthday, today),
+                    }
+                })
+                .collect();
             birthdays.sort_by(|a, b| {
                 a.days_until
                     .cmp(&b.days_until)
@@ -736,9 +726,9 @@ impl CardDavMcpService {
                 birthdays,
                 reference_date: today.format("%Y-%m-%d").to_string(),
                 days: params.days,
-                contacts_scanned: scanned,
-                unparseable_birthdays: unparseable,
-                unparseable_cards,
+                contacts_scanned: scan.scanned,
+                unparseable_birthdays: scan.unparseable_birthdays,
+                unparseable_cards: scan.unparseable_cards,
             })
         }
         .instrument(span.clone())

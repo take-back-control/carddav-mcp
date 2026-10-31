@@ -46,7 +46,9 @@ asked for 4.0; update patches the stored card in the version its data is in.
 `contact_write.rs` is the write flow: read, patch, PUT, read back in the
 version written, undo when the readback disagrees. `contact_page.rs` is the
 read side: an href-ordered page cut from a `PROPFIND` listing and fetched
-with `addressbook-multiget`, and one card by href. `contact_sync.rs` is
+with `addressbook-multiget`, and one card by href. `birthday_scan.rs` is
+the birthday read: the same listing, then partial `addressbook-multiget`
+pages carrying only the birthday fields. `contact_sync.rs` is
 incremental sync: one RFC 6578 `sync-collection` report per pass, paged here
 in href order, the next pass anchored to the pass's first report; its module
 doc holds the no-loss argument and `docs/sharing-and-sync.md` the operator
@@ -566,3 +568,23 @@ cargo test --all-features --locked
   `python3 scripts/test_publish_oci.py --layout /path/to/oci --digest sha256:...`;
   this checks all blobs, SPDX/SLSA, same-digest replay and conflicting-tag
   refusal. The helper assumes a single authorized release writer.
+- **A scan that needs three fields of every card must not ask for every
+  card.** `upcoming_birthdays` fetched every card whole in one
+  `addressbook-query`; Julian's `Contacts` (photos included) is over the
+  8 MiB `CARDDAV_MCP_DAV_MAX_RESPONSE_BYTES`, so on `v0.4.1` every call
+  answered "CardDAV response exceeds the configured size cap", measured
+  2026-10-31 from a mounting session. The 2026-10-24 `list_contacts`
+  pitfall above named the same shape and only `list_contacts` was moved off
+  it. `birthday_scan` lists hrefs, then multigets `SCAN_PAGE` members with a
+  partial `address-data` (`<card:prop name="BDAY"/>` …), which Stalwart
+  honours in `serialize_vcard_with_props` (`crates/dav/src/card/query.rs`);
+  the whole-book `list_contacts` client call is `#[cfg(test)]` now, kept
+  only to reproduce the failure. Raising the cap is not the fix: the next
+  photo moves the cliff.
+- The partial card carries `VERSION` only when the stored card has a
+  `VERSION` entry, since Stalwart writes it from the entry rather than from
+  the request; `ensure_version` supplies the requested one before parsing.
+  And the fix's test had to be sized against **both** wrong shapes: 60 cards
+  with 200 KB photos is over the cap for the whole book *and* for one page
+  of whole cards, so neither the old query nor a paging-without-`prop`
+  regression passes it (mutation checked 2026-10-31).
