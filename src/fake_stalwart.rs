@@ -21,6 +21,17 @@
 //! `normalizes_pref` keeps the label and normalizes the data; and
 //! `drops` names properties the server silently does not keep.
 //!
+//! For partial retrieval: an `addressbook-multiget` whose `address-data`
+//! names `<card:prop name="X"/>` children renders only those properties,
+//! as Stalwart's `serialize_vcard_with_props` does, and `VERSION` only when
+//! it is named (and `partial_omits_version` is off: Stalwart writes it from
+//! the stored entry, and a card stored without one has none to write).
+//! `ignores_partial` is a server that sends the whole card regardless;
+//! `raw_multiget` serves a path's text verbatim (a card that does not
+//! parse); `multiget_extra` answers for one stored card nobody named.
+//! Not emulated: a `prop` with a group or `novalue`, which the client never
+//! sends.
+//!
 //! For paging: `PROPFIND` with `Depth: 1` on a book lists the collection
 //! (with `getctag`) and its members (with `getetag`); `addressbook-multiget`
 //! renders the named members and answers a 404 `propstat` for one that is
@@ -170,6 +181,17 @@ pub struct State {
     pub vanish_after_report: Option<String>,
     /// Every request served, `(method, path)`, in order.
     pub requests: Vec<(String, String)>,
+    /// Every `REPORT` body, in order.
+    pub reports: Vec<String>,
+    /// A partial `address-data` that names `VERSION` still gets none.
+    pub partial_omits_version: bool,
+    /// Every `address-data` renders the whole card, `prop` list or not.
+    pub ignores_partial: bool,
+    /// Served verbatim for a path in a multiget, in place of its rendering:
+    /// a card the server holds that does not parse.
+    pub raw_multiget: BTreeMap<String, String>,
+    /// A stored card the multiget answers for although it was not named.
+    pub multiget_extra: Option<String>,
     next_etag: u64,
 }
 
@@ -225,6 +247,40 @@ impl State {
             }
             .serialize(),
         )
+    }
+
+    /// The card at `path` carrying only `names`, as a partial
+    /// `address-data` renders it. Empty `names` is the whole card.
+    pub fn render_partial(
+        &self,
+        path: &str,
+        version: Option<Version>,
+        names: &[String],
+    ) -> Option<String> {
+        if let Some(raw) = self.raw_multiget.get(path) {
+            return Some(raw.clone());
+        }
+        let full = self.render(path, version)?;
+        if names.is_empty() || self.ignores_partial {
+            return Some(full);
+        }
+        let card = VCard::parse(&full).unwrap();
+        let wants_version =
+            !self.partial_omits_version && names.iter().any(|name| name == "VERSION");
+        let rendered = VCard {
+            version: card.version,
+            properties: card
+                .properties
+                .into_iter()
+                .filter(|property| names.iter().any(|name| property.is(name)))
+                .collect(),
+        }
+        .serialize();
+        Some(if wants_version {
+            rendered
+        } else {
+            rendered.replacen(&format!("VERSION:{}\r\n", card.version), "", 1)
+        })
     }
 
     /// An href as this server writes it.
@@ -364,6 +420,11 @@ impl FakeStalwart {
             sync_reports_collection: true,
             vanish_after_report: None,
             requests: Vec::new(),
+            reports: Vec::new(),
+            partial_omits_version: false,
+            ignores_partial: false,
+            raw_multiget: BTreeMap::new(),
+            multiget_extra: None,
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -711,23 +772,33 @@ impl Respond for Responder {
             }
             "REPORT" if String::from_utf8_lossy(&request.body).contains("addressbook-multiget") => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
+                state.reports.push(body.clone());
+                let names: Vec<String> = body
+                    .split("<card:prop name=\"")
+                    .skip(1)
+                    .filter_map(|rest| rest.split('"').next())
+                    .map(ToOwned::to_owned)
+                    .collect();
                 let version = body
                     .split("address-data")
                     .nth(1)
                     .and_then(|element| element.split("version=\"").nth(1))
                     .and_then(|rest| rest.split('"').next())
                     .and_then(Version::parse);
-                let hrefs: Vec<String> = body
+                let mut hrefs: Vec<String> = body
                     .split("<d:href>")
                     .skip(1)
                     .filter_map(|rest| rest.split("</d:href>").next())
                     .map(|href| state.key(&href.replace("&amp;", "&")))
                     .collect();
+                if let Some(extra) = state.multiget_extra.clone() {
+                    hrefs.push(extra);
+                }
                 let mut xml = String::from(
                     r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">"#,
                 );
                 for href in hrefs {
-                    match state.render(&href, version) {
+                    match state.render_partial(&href, version, &names) {
                         Some(rendered) => {
                             let _ = write!(
                                 xml,
@@ -758,6 +829,7 @@ impl Respond for Responder {
             }
             "REPORT" => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
+                state.reports.push(body.clone());
                 // The attribute on `address-data`, not the XML
                 // declaration's `version="1.0"`.
                 let version = body

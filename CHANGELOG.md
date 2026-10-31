@@ -4,6 +4,22 @@ This project follows semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-10-31
+
+### Fixed
+
+- `upcoming_birthdays` answered every call on an address book with photos
+  with "CardDAV response exceeds the configured size cap": it fetched every
+  card whole in one `addressbook-query`, and Julian's `Contacts` is over the
+  8 MiB cap. It now lists the book (`PROPFIND`, hrefs and `ETag`s only) and
+  reads its members 50 at a time with `addressbook-multiget` and an RFC 6352
+  partial `address-data` naming only `VERSION`, `UID`, `FN`, `N` and `BDAY`,
+  so no photo or other binary is transferred. There is no fallback to whole
+  cards; a listing the server truncates is refused rather than answered as
+  the whole book. `full_name` falls back to the given and family names when
+  a card has no `FN`. Full-card reads (`list_contacts`, `get_contact`,
+  `search_contacts`, `sync_contacts`) are unchanged.
+
 ## [0.4.1] - 2026-10-29
 
 ### Security
