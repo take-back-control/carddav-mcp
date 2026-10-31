@@ -3,7 +3,7 @@
 //!
 //! `upcoming_birthdays` has to look at every card, and it used to ask for
 //! every card's whole body in one `addressbook-query`. A book with photos is
-//! megabytes: Julian's `Contacts` (366 cards) crossed the 8 MiB response cap
+//! megabytes: Julian's `Contacts` (419 cards) crossed the 8 MiB response cap
 //! and the tool answered every call with "`CardDAV` response exceeds the
 //! configured size cap", measured 2026-10-31 on `v0.4.1`. Nothing in the
 //! answer needs a photo.
@@ -630,6 +630,26 @@ mod tests {
                 .iter()
                 .all(|f| f.full_name.as_deref() != Some("Stranger"))
         );
+        assert_eq!(scan.found.len(), 2);
+    }
+
+    /// A multiget that answers for one card twice reports it once.
+    #[tokio::test]
+    async fn a_card_answered_twice_is_counted_once() {
+        let fake = book_of_photos(2, 0).await;
+        fake.with(|state| state.multiget_extra = Some(format!("{BOOK}c0000.vcf")));
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            1,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 2);
         assert_eq!(scan.found.len(), 2);
     }
 }
