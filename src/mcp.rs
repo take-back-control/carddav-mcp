@@ -344,6 +344,45 @@ pub struct UpcomingBirthdaysParams {
     pub reference_date: Option<String>,
 }
 
+/// The tool's answer from a scan: each match with its next occurrence and
+/// age, soonest first, then by name.
+fn birthdays_result(
+    scan: birthday_scan::Scan,
+    today: NaiveDate,
+    days: u32,
+) -> UpcomingBirthdaysResult {
+    let mut birthdays: Vec<UpcomingBirthday> = scan
+        .found
+        .into_iter()
+        .map(|found| {
+            let next = today + chrono::Duration::days(i64::from(found.days_until));
+            UpcomingBirthday {
+                href: found.href,
+                uid: found.uid,
+                full_name: found.full_name,
+                month_day: format!("{:02}-{:02}", found.birthday.month, found.birthday.day),
+                turning: birthday::turning(&found.birthday, today),
+                birthday: found.birthday.raw,
+                days_until: found.days_until,
+                next_occurrence: next.format("%Y-%m-%d").to_string(),
+            }
+        })
+        .collect();
+    birthdays.sort_by(|a, b| {
+        a.days_until
+            .cmp(&b.days_until)
+            .then_with(|| a.full_name.cmp(&b.full_name))
+    });
+    UpcomingBirthdaysResult {
+        birthdays,
+        reference_date: today.format("%Y-%m-%d").to_string(),
+        days,
+        contacts_scanned: scan.scanned,
+        unparseable_birthdays: scan.unparseable_birthdays,
+        unparseable_cards: scan.unparseable_cards,
+    }
+}
+
 const fn default_birthday_days() -> u32 {
     14
 }
@@ -686,50 +725,13 @@ impl CardDavMcpService {
 
             // Birthday fields only, a page at a time: whole cards with
             // photos exceed the response cap (see `birthday_scan`).
-            let mut scan = birthday_scan::Scan::default();
-            for href in hrefs {
-                birthday_scan::scan_book(
-                    &self.carddav,
-                    &token.0,
-                    &href,
-                    today,
-                    params.days,
-                    &mut scan,
-                )
-                .await
-                .map_err(map_carddav_err)?;
-            }
-            let mut birthdays: Vec<UpcomingBirthday> = scan
-                .found
-                .into_iter()
-                .map(|found| {
-                    let next = today + chrono::Duration::days(i64::from(found.days_until));
-                    UpcomingBirthday {
-                        href: found.href,
-                        uid: found.uid,
-                        full_name: found.full_name,
-                        month_day: format!("{:02}-{:02}", found.birthday.month, found.birthday.day),
-                        birthday: found.birthday.raw.clone(),
-                        days_until: found.days_until,
-                        next_occurrence: next.format("%Y-%m-%d").to_string(),
-                        turning: birthday::turning(&found.birthday, today),
-                    }
-                })
-                .collect();
-            birthdays.sort_by(|a, b| {
-                a.days_until
-                    .cmp(&b.days_until)
-                    .then_with(|| a.full_name.cmp(&b.full_name))
-            });
-            count = Some(birthdays.len());
-            structured_result(&UpcomingBirthdaysResult {
-                birthdays,
-                reference_date: today.format("%Y-%m-%d").to_string(),
-                days: params.days,
-                contacts_scanned: scan.scanned,
-                unparseable_birthdays: scan.unparseable_birthdays,
-                unparseable_cards: scan.unparseable_cards,
-            })
+            let scan =
+                birthday_scan::scan_books(&self.carddav, &token.0, &hrefs, today, params.days)
+                    .await
+                    .map_err(map_carddav_err)?;
+            let result = birthdays_result(scan, today, params.days);
+            count = Some(result.birthdays.len());
+            structured_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -1156,6 +1158,58 @@ fn contact_summary(contact: DavContact) -> ContactSummary {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    /// The mapping from a scan to the answer: next occurrence across the
+    /// leap day, age only with a year, order by distance then name, and the
+    /// counts passed through.
+    #[test]
+    fn birthdays_result_maps_dates_ages_order_and_counts() {
+        let today = NaiveDate::from_ymd_opt(2027, 2, 27).unwrap();
+        let found = |name: &str, raw: &str, days_until: u32| birthday_scan::Found {
+            href: format!("/dav/card/u/default/{name}.vcf"),
+            uid: Some(name.to_owned()),
+            full_name: Some(name.to_owned()),
+            birthday: birthday::parse_bday(raw).unwrap(),
+            days_until,
+        };
+        let scan = birthday_scan::Scan {
+            found: vec![
+                found("Leap", "1996-02-29", 2),
+                found("Bea", "--02-28", 1),
+                found("Abe", "1990-02-28", 1),
+            ],
+            scanned: 374,
+            unparseable_birthdays: 2,
+            unparseable_cards: 1,
+        };
+        let result = birthdays_result(scan, today, 3);
+        let rows: Vec<(&str, &str, &str, Option<i32>)> = result
+            .birthdays
+            .iter()
+            .map(|b| {
+                (
+                    b.full_name.as_deref().unwrap(),
+                    b.month_day.as_str(),
+                    b.next_occurrence.as_str(),
+                    b.turning,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Abe", "02-28", "2027-02-28", Some(37)),
+                ("Bea", "02-28", "2027-02-28", None),
+                ("Leap", "02-29", "2027-03-01", Some(31)),
+            ]
+        );
+        assert_eq!(result.birthdays[2].birthday, "1996-02-29");
+        assert_eq!(result.reference_date, "2027-02-27");
+        assert_eq!(result.days, 3);
+        assert_eq!(result.contacts_scanned, 374);
+        assert_eq!(result.unparseable_birthdays, 2);
+        assert_eq!(result.unparseable_cards, 1);
+    }
 
     #[test]
     fn list_limit_is_bounded() {

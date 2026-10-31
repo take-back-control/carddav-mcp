@@ -26,7 +26,9 @@
 //! as Stalwart's `serialize_vcard_with_props` does, and `VERSION` only when
 //! it is named (and `partial_omits_version` is off: Stalwart writes it from
 //! the stored entry, and a card stored without one has none to write).
-//! `ignores_partial` is a server that sends the whole card regardless.
+//! `ignores_partial` is a server that sends the whole card regardless;
+//! `raw_multiget` serves a path's text verbatim (a card that does not
+//! parse); `multiget_extra` answers for one stored card nobody named.
 //! Not emulated: a `prop` with a group or `novalue`, which the client never
 //! sends.
 //!
@@ -185,6 +187,11 @@ pub struct State {
     pub partial_omits_version: bool,
     /// Every `address-data` renders the whole card, `prop` list or not.
     pub ignores_partial: bool,
+    /// Served verbatim for a path in a multiget, in place of its rendering:
+    /// a card the server holds that does not parse.
+    pub raw_multiget: BTreeMap<String, String>,
+    /// A stored card the multiget answers for although it was not named.
+    pub multiget_extra: Option<String>,
     next_etag: u64,
 }
 
@@ -250,6 +257,9 @@ impl State {
         version: Option<Version>,
         names: &[String],
     ) -> Option<String> {
+        if let Some(raw) = self.raw_multiget.get(path) {
+            return Some(raw.clone());
+        }
         let full = self.render(path, version)?;
         if names.is_empty() || self.ignores_partial {
             return Some(full);
@@ -413,6 +423,8 @@ impl FakeStalwart {
             reports: Vec::new(),
             partial_omits_version: false,
             ignores_partial: false,
+            raw_multiget: BTreeMap::new(),
+            multiget_extra: None,
             next_etag: 100,
         }));
         for verb in ["PUT", "GET", "DELETE", "REPORT", "PROPFIND"] {
@@ -773,12 +785,15 @@ impl Respond for Responder {
                     .and_then(|element| element.split("version=\"").nth(1))
                     .and_then(|rest| rest.split('"').next())
                     .and_then(Version::parse);
-                let hrefs: Vec<String> = body
+                let mut hrefs: Vec<String> = body
                     .split("<d:href>")
                     .skip(1)
                     .filter_map(|rest| rest.split("</d:href>").next())
                     .map(|href| state.key(&href.replace("&amp;", "&")))
                     .collect();
+                if let Some(extra) = state.multiget_extra.clone() {
+                    hrefs.push(extra);
+                }
                 let mut xml = String::from(
                     r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">"#,
                 );

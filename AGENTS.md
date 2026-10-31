@@ -579,8 +579,11 @@ cargo test --all-features --locked
   partial `address-data` (`<card:prop name="BDAY"/>` …), which Stalwart
   honours in `serialize_vcard_with_props` (`crates/dav/src/card/query.rs`);
   the whole-book `list_contacts` client call is `#[cfg(test)]` now, kept
-  only to reproduce the failure. Raising the cap is not the fix: the next
-  photo moves the cliff.
+  only to reproduce the failure. Raising the cap is not the fix and was
+  tried: `oddie-apps/platform` `8db2f43f` set 48 MiB on 2026-10-31 and
+  `929a65bd` reverted it twelve minutes later because the book (419 cards,
+  single cards at 150 KB) is larger than that too. A partial card is
+  a few hundred bytes.
 - The partial card carries `VERSION` only when the stored card has a
   `VERSION` entry, since Stalwart writes it from the entry rather than from
   the request; `ensure_version` supplies the requested one before parsing.

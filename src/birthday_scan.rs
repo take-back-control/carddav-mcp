@@ -26,7 +26,7 @@ use chrono::NaiveDate;
 
 use crate::birthday::{self, Birthday};
 use crate::carddav_client::{CardDavClient, CardDavError};
-use crate::vcard::{VCard, Version, typed};
+use crate::vcard::{VCard, Version, syntax, typed};
 
 /// The properties a birthday answer is built from: the date, the names it
 /// is reported under, and the card's identity. `VERSION` is named so the
@@ -64,6 +64,21 @@ pub struct Scan {
     pub unparseable_birthdays: usize,
     /// Cards the server returned that do not parse as a vCard.
     pub unparseable_cards: usize,
+}
+
+/// Scan every book in `book_hrefs`, accumulating one [`Scan`].
+pub async fn scan_books(
+    client: &CardDavClient,
+    token: &str,
+    book_hrefs: &[String],
+    today: NaiveDate,
+    days: u32,
+) -> Result<Scan, CardDavError> {
+    let mut scan = Scan::default();
+    for href in book_hrefs {
+        scan_book(client, token, href, today, days, &mut scan).await?;
+    }
+    Ok(scan)
 }
 
 /// Scan one book into `scan`: list it, then read its members' birthday
@@ -146,24 +161,25 @@ fn display_name(card: &VCard) -> Option<String> {
 
 /// The partial card with a `VERSION` line, inserted after `BEGIN:VCARD` when
 /// the server wrote none. The value is the version the request asked for,
-/// which is the version the server rendered in.
+/// which is the version the server rendered in. Lines are read unfolded, as
+/// `VCard::parse` reads them, so a folded value that happens to continue
+/// with `VERSION:` is not mistaken for the property.
 fn ensure_version(vcard: &str) -> String {
-    let has_version = vcard.lines().any(|line| {
+    let lines = syntax::unfold(vcard);
+    let is_version = |line: &String| {
         line.split([':', ';'])
             .next()
             .is_some_and(|name| name.trim().eq_ignore_ascii_case("VERSION"))
-    });
-    if has_version {
+    };
+    if lines.iter().any(is_version) {
         return vcard.to_owned();
     }
     let mut out = String::with_capacity(vcard.len() + 16);
     let mut inserted = false;
-    for line in vcard.split_inclusive('\n') {
+    for line in &lines {
         out.push_str(line);
+        out.push_str("\r\n");
         if !inserted && line.trim().eq_ignore_ascii_case("BEGIN:VCARD") {
-            if !line.ends_with('\n') {
-                out.push_str("\r\n");
-            }
             out.push_str("VERSION:");
             out.push_str(SCAN_VERSION.as_str());
             out.push_str("\r\n");
@@ -193,7 +209,8 @@ mod tests {
         CardDavClient::new(&fake.server.uri(), None, DEFAULT_DAV_MAX_RESPONSE_BYTES).unwrap()
     }
 
-    /// A base64 `PHOTO` of `bytes` characters, folded the way Apple folds.
+    /// A base64 `PHOTO` of `bytes` characters on one line; the fake folds it
+    /// when it renders.
     fn photo(bytes: usize) -> String {
         let mut line = String::from("PHOTO;ENCODING=b;TYPE=JPEG:");
         line.push_str(&"QUJD".repeat(bytes / 4));
@@ -218,8 +235,8 @@ mod tests {
         let fake = FakeStalwart::start(Version::V3, true).await;
         fake.with(|state| {
             for i in 0..count {
-                // Offsets 0..count days from 2026-10-31, wrapping weekly so
-                // a 30-day window has a known number of matches.
+                // Offsets 0..60 days from 2026-10-31, repeating every 60
+                // cards, so a window of N days has a known number of matches.
                 let date =
                     day(1980, 10, 31) + chrono::Duration::days(i64::try_from(i % 60).unwrap());
                 state.seed(
@@ -412,8 +429,17 @@ mod tests {
         assert_eq!(scan.found.len(), 1);
         assert_eq!(
             ensure_version("BEGIN:VCARD\nFN:x\nEND:VCARD\n"),
-            "BEGIN:VCARD\nVERSION:3.0\r\nFN:x\nEND:VCARD\n"
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\nEND:VCARD\r\n"
         );
+        // A folded value continuing with `VERSION:` is not a VERSION line.
+        let folded = "BEGIN:VCARD\r\nFN:Long\r\n VERSION:not\r\nEND:VCARD\r\n";
+        let fixed = ensure_version(folded);
+        assert!(fixed.contains("\r\nVERSION:3.0\r\n"), "{fixed}");
+        let card = VCard::parse(&fixed).unwrap();
+        assert_eq!(card.text("FN").as_deref(), Some("LongVERSION:not"));
+        // A card that has one is left as it is.
+        let with = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:x\r\nEND:VCARD\r\n";
+        assert_eq!(ensure_version(with), with);
     }
 
     /// Paging edges: an empty book makes no card request, a book of
@@ -524,5 +550,86 @@ mod tests {
         assert_eq!(scan.found.len(), 1);
         assert_eq!(scan.found[0].full_name.as_deref(), Some("Leap"));
         assert_eq!(scan.found[0].days_until, 1);
+    }
+
+    /// Every book adds to one count: `contacts_scanned` is the sum over the
+    /// books scanned, not the last book's size.
+    #[tokio::test]
+    async fn every_book_scanned_adds_to_one_count() {
+        let fake = book_of_photos(3, 0).await;
+        fake.with(|state| {
+            state.seed(
+                "/dav/card/u/other/x.vcf",
+                &card("x", "Other Book", Some("1990-11-01"), 0),
+            );
+            state.seed("/dav/card/u/other/y.vcf", &card("y", "No Date", None, 0));
+        });
+        let books = [BOOK.to_owned(), "/dav/card/u/other/".to_owned()];
+        let scan = scan_books(&deployed_client(&fake), TOKEN, &books, day(2026, 10, 31), 1)
+            .await
+            .unwrap();
+        assert_eq!(scan.scanned, 5);
+        let mut names: Vec<String> = scan.found.into_iter().filter_map(|f| f.full_name).collect();
+        names.sort();
+        assert_eq!(names, ["Other Book", "Person 0000", "Person 0001"]);
+    }
+
+    /// A card the server holds that does not parse is counted and skipped;
+    /// the rest of the page still answers.
+    #[tokio::test]
+    async fn a_card_that_does_not_parse_is_counted_not_fatal() {
+        let fake = book_of_photos(2, 0).await;
+        fake.with(|state| {
+            state
+                .raw_multiget
+                .insert(format!("{BOOK}c0000.vcf"), "not a vCard at all".to_owned());
+        });
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            1,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 2);
+        assert_eq!(scan.unparseable_cards, 1);
+        assert_eq!(scan.found.len(), 1);
+        assert_eq!(scan.found[0].full_name.as_deref(), Some("Person 0001"));
+    }
+
+    /// A multiget that answers for a card it was not asked about (here, one
+    /// in another book) does not count it or report its birthday.
+    #[tokio::test]
+    async fn a_card_the_page_did_not_name_is_not_reported() {
+        let fake = book_of_photos(2, 0).await;
+        fake.with(|state| {
+            state.seed(
+                "/dav/card/u/other/x.vcf",
+                &card("x", "Stranger", Some("1990-10-31"), 0),
+            );
+            state.multiget_extra = Some("/dav/card/u/other/x.vcf".to_owned());
+        });
+        let mut scan = Scan::default();
+        scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            BOOK,
+            day(2026, 10, 31),
+            1,
+            &mut scan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(scan.scanned, 2);
+        assert!(
+            scan.found
+                .iter()
+                .all(|f| f.full_name.as_deref() != Some("Stranger"))
+        );
+        assert_eq!(scan.found.len(), 2);
     }
 }
