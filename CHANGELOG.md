@@ -8,6 +8,7 @@ This project follows semantic versioning.
 
 ### Security
 
+- Runtime base `gcr.io/distroless/cc-debian13:nonroot` moves to the current build, fixing CVE-2026-136270 (glibc), CVE-2026-107494 and CVE-2026-124709 (OpenSSL), which fail the release image scan.
 - Lockfile updates for advisories published after the previous release: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592) where present, `quinn-udp` 0.5.16 (RUSTSEC-2026-0538) where present. RUSTSEC-2026-0457 and RUSTSEC-2026-0462 (rmcp OAuth client and Streamable HTTP client transports) are recorded as not applicable in `deny.toml`, `.cargo/audit.toml` and `osv-scanner.toml`: only the server transport is compiled, as in jmap-mcp.
 
 ### Fixed
