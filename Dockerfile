@@ -23,7 +23,7 @@ RUN cargo build --release --locked && \
 
 # The current Debian 12 distroless tag still contains vulnerable OpenSSL.
 # Debian 13 supplies the fixed package; final-image scanning remains mandatory.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:3ee00291cf386ec52a552e6a858d555debd74776eb4bfa53fa3df2cd6677515e
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 ARG APP_VERSION=0.0.0-dev
 ARG VCS_REF=unknown
