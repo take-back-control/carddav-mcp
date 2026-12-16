@@ -19,6 +19,10 @@ ignore = [
     # limit. Only the server transport is compiled (no
     # `transport-streamable-http-client*` feature). Remove when rmcp >= 3.9.
     { id = "RUSTSEC-2026-0462", reason = "rmcp client transports are not compiled" },
+    # chrono is marked unmaintained with no patched version; the suggested
+    # replacements (jiff, time) are a rewrite of every date path.
+    # Informational, not a vulnerability. Remove when it is replaced.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched version" },
 ]
 
 [bans]

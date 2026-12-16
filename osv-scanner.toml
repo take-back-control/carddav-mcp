@@ -9,3 +9,7 @@ reason = "rmcp OAuth client (auth feature) is not compiled; only transport-strea
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0462"
 reason = "rmcp Streamable HTTP client transports are not compiled; only the server transport is enabled. Remove when rmcp >= 3.9."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained with no patched version; informational, not a vulnerability. Remove when chrono is replaced."
