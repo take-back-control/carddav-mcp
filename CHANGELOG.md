@@ -4,6 +4,13 @@ This project follows semantic versioning.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-16
+
+### Fixed
+
+- Advertise RFC 9207 issuer identification and return `iss` (our issuer, never the upstream IdP's) on every `/oauth/callback` redirect, success and error. ChatGPT uses its stable callback `https://chatgpt.com/connector_platform_oauth_redirect` only for servers that do this.
+- `/register` rejects an unlisted redirect URI with an RFC 7591 JSON `invalid_redirect_uri` error (was plain text, shown by ChatGPT only as "settings rejected") and logs the rejected URI. The allowlist itself stays deployment configuration.
+
 ## [0.4.2] - 2026-10-31
 
 ### Fixed
