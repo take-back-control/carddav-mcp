@@ -6,6 +6,10 @@ This project follows semantic versioning.
 
 ## [0.4.3] - 2026-12-16
 
+### Security
+
+- Lockfile updates for advisories published after the previous release: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592) where present, `quinn-udp` 0.5.16 (RUSTSEC-2026-0538) where present. RUSTSEC-2026-0457 and RUSTSEC-2026-0462 (rmcp OAuth client and Streamable HTTP client transports) are recorded as not applicable in `deny.toml`, `.cargo/audit.toml` and `osv-scanner.toml`: only the server transport is compiled, as in jmap-mcp.
+
 ### Fixed
 
 - Advertise RFC 9207 issuer identification and return `iss` (our issuer, never the upstream IdP's) on every `/oauth/callback` redirect, success and error. ChatGPT uses its stable callback `https://chatgpt.com/connector_platform_oauth_redirect` only for servers that do this.
