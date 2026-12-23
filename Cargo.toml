@@ -1,0 +1,98 @@
+[package]
+name = "carddav-mcp"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Remote MCP server exposing Stalwart CardDAV address books over streamable HTTP"
+license = "MIT"
+repository = "https://github.com/take-back-control/carddav-mcp"
+publish = false
+
+[dependencies]
+tokio = { version = "1.41", features = ["macros", "rt-multi-thread", "rt", "signal", "net", "time"] }
+axum = "0.7"
+base64 = "0.22"
+# Prometheus metrics, text-format only (drops the vulnerable protobuf 2.x dep).
+prometheus = { version = "0.13", default-features = false }
+# Token-bucket rate limiting. Per-identity buckets keyed on sha256(bearer)[..16]
+# and on the Logto `sub`.
+governor = "0.7"
+tower-http = { version = "0.6", features = ["limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# OpenTelemetry tracing export. Active only when OTEL_EXPORTER_OTLP_ENDPOINT
+# is set. Version skew is real: tracing-opentelemetry 0.33 <-> opentelemetry
+# 0.32 — do not bump independently.
+tracing-opentelemetry = "0.33"
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
+opentelemetry_sdk = "0.32.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+thiserror = "2.0"
+# rustls-only HTTP client for CardDAV calls to Stalwart and the JWKS fetch
+# from Logto.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# Civil-date arithmetic for the birthday window: next occurrence of a MM-DD,
+# and the leap-day case. Already in the tree via iana-time-zone consumers, so
+# this adds no crate. `clock` is the only feature needed (UTC today when the
+# caller supplies no reference date); `default-features = false` drops the
+# localtime and oldtime surface.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# SHA-256 of access tokens for cache keys — never store the raw token as a key.
+sha2 = "0.11.1"
+# Key that signs the OAuth proxy state + vCard UID generation.
+rand = "0.8"
+# Logto access-token validation: RS256 JWT signature + aud/exp checks against
+# the JWKS published at {authorization_server}/jwks.
+jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc_rs"] }
+# Official MCP Rust SDK. `transport-streamable-http-server` enables the
+# session manager + http transport we mount via `Router::nest_service`.
+# rmcp re-exports `schemars` (1.x) — we use `rmcp::schemars`, never a
+# separately-versioned schemars dep.
+rmcp = { version = "3.9", features = ["transport-streamable-http-server"] }
+# `futures` is transitive via rmcp; listed so session.rs can name `Stream`.
+futures = { version = "0.3", default-features = false }
+# Hex-encode token-hash cache keys + audit hashes.
+hex = "0.4"
+# URL parsing for the OAuth proxy + DAV href same-origin confinement.
+url = "2.5"
+# Compare DAV paths by their decoded form: Stalwart re-encodes the account
+# segment (`%40`) on output whatever spelling a request used.
+percent-encoding = "2.3"
+# Pull-based XML reader for WebDAV `multistatus` bodies. Namespace-agnostic
+# `local_name()` matching keeps us robust against Stalwart's prefix choices.
+# No DTD/entity expansion is enabled, so there is no XXE surface.
+quick-xml = "0.41"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+# Mock Stalwart CardDAV + Logto JWKS endpoints in integration tests.
+wiremock = "0.6"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+unimplemented = "warn"
+todo = "warn"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[lints.rust]
+unsafe_code = "forbid"

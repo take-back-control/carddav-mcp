@@ -1,0 +1,16 @@
+services:
+  carddav-mcp:
+    image: ghcr.io/take-back-control/carddav-mcp:latest
+    platform: linux/amd64
+    env_file: .env
+    environment:
+      CARDDAV_MCP_METRICS_BIND_ADDR: 0.0.0.0:9090
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

@@ -1,0 +1,52 @@
+# Changelog
+
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
+semantic versioning. Versions before 0.5.0 were not published here.
+
+## [0.5.0] - 2026-12-23
+
+### Before you upgrade
+
+- `CARDDAV_MCP_TRUSTED_PROXY_HOPS` now defaults to 1, for a single reverse proxy. Behind two proxies, set it to 2.
+- If you set `RUST_LOG`, for example from an older `.env.example`, add `rmcp::service=error`. Otherwise tool errors, which can contain contact data, reach the log.
+- If a browser app on another origin calls `/mcp`, set `CARDDAV_MCP_ALLOWED_ORIGINS` to a comma-separated list of all allowed origins, each with its scheme. The default allows the public URL's origin and loopback; other origins get 403. Requests without `Origin` still pass.
+- Queries on the metric `carddav_mcp_initialize_rejected_total` must drop the `bucket` label, which is gone.
+- Queries on the audit log must use `user_hash` and `resource_hash`, which replace the clear user and DAV hrefs.
+
+### Security
+
+- Updated the MCP library to rmcp 3.9, which has no known vulnerabilities.
+- `/mcp` validates the browser `Origin` header, as the MCP transport requires.
+- Anonymous requests to `/authorize` can no longer block new logins: the login state is signed and travels in the URL instead of filling a table on the server.
+- An MCP session works only for the user who opened it; another user's token gets 404.
+- A non-ASCII `Mcp-Session-Id` header no longer skips the limit on new sessions.
+- `delete_contact` reads the target first and refuses anything that is not a contact. The href of an address book deleted the whole book before.
+- The DAV client no longer follows redirects to another origin, which could send the contact card along.
+- Logs no longer contain query strings (which carried the OAuth code), rejected redirect URIs, key ids from tokens or, by default, tool errors.
+
+### Changed
+
+- Tools refuse unknown input fields, such as `email` instead of `emails`. They were ignored before and the call reported success.
+- Tool results no longer contain the raw `vcard`, except for a card that cannot be parsed. Embedded photos filled the context of AI clients; results give their size only.
+- Every tool declares all four MCP annotation hints; `update_contact` is destructive and `delete_contact` idempotent.
+- `initialize` with protocol version 2026-07-28 is answered with 2025-11-25.
+- A `/mcp` POST without a session and without the `_meta` keys of protocol 2026-07-28 gets 400 instead of 422, unless it is `initialize`. With those keys, `server/discover` gets 404, so that clients fall back to `initialize`.
+- A refused bearer gets `error="invalid_token"` in `WWW-Authenticate`.
+- `/authorize`, `/oauth/callback` and `/token` errors are RFC 6749 JSON (`error`, `error_description`).
+- `/register` without a usable `redirect_uris` answers `400 invalid_redirect_uri` (RFC 7591) instead of `201`.
+- Each 401 and 429 logs one WARN line with a fixed reason code.
+
+### Fixed
+
+- On SIGTERM, running requests get up to 8 seconds to finish instead of being cut off.
+- Creating a contact with a UID that is already in the address book says so instead of reporting missing sharing rights.
+- `search_contacts` downloads only the contacts it returns, so a broad search with a lower `limit` no longer fails on address books with photos. The new `complete` field is false when more contacts may match.
+- Valid tokens no longer get 401 while the signing keys cannot be fetched. A key already held keeps working for up to two hours after the last successful fetch; a token whose key is unknown gets 500 instead of 401 `invalid_token`.
+- `/token` answers 502 when the provider's response breaks off, instead of 200 with an empty body.
+- When the server does not answer a `create_contact`, the error says that the contact may exist and gives the UID to retry with, so a retry creates no duplicate.
+- `compose.yaml` passes every setting in `.env` to the container. It ignored the rate limits, `CARDDAV_MCP_TRUSTED_PROXY_HOPS` and others.
+- The 429 for too many new sessions is a JSON-RPC error with `Retry-After`, so clients can show it and know when to retry.
+- Clients that send `server/discover` before `initialize` use one slot of the new-session limit per connect instead of two.
+- The server introduces itself to clients as `carddav-mcp` with its own version, not as the SDK.
+- `list_contacts` and `sync_contacts` no longer fail on pages with many photos; cards are fetched ten at a time.
+- The `update_contact` description says that a supplied list, such as `phones`, replaces the whole stored list, and names the result fields to resend so that types and labels survive.

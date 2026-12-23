@@ -1,0 +1,39 @@
+# Contact model
+
+Contacts are vCards, and an update keeps everything it does not change. Every returned contact has
+typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
+`birthday`, `anniversary`, `organization`, `related`, `photo`, ...), a
+`properties` list holding the whole card with parameters. The bytes of an
+embedded photo, logo or sound are left out and only their size is given. A card
+that cannot be parsed comes back as text in `vcard`, with `parse_error`.
+
+`create_contact` writes vCard 3.0 by default, which is what Apple and most
+CardDAV clients expect, or RFC 6350 vCard 4.0 with `version: "4.0"`.
+`update_contact` changes only the fields it is given: omitted fields keep
+their stored value, `null` removes one, and every property the call does not
+name (`PHOTO`, `ADR`, `X-ABRELATEDNAMES`, unknown extensions) is preserved as
+stored. Birthdays and anniversaries take `YYYY-MM-DD` or `--MM-DD` for an
+unknown year. Any other property can be written by name through
+`set_properties` and `remove_properties`. Converting a card between versions
+is explicit and refuses, rather than drops, properties the target cannot hold.
+
+`list_contacts` returns up to 100 cards per call in href order with a
+`next_cursor` for the following page, `complete` when none follows and
+`missing` for members listed but not returned; the cursor is bound to the
+address book and reports when the book changed under it. `get_contact` fetches
+one card by href with its `ETag`, in the server's default vCard rendering or
+the `version` asked for.
+
+Shared address books, their `rights` and `sync_contacts` are described in
+[sharing and sync](sharing-and-sync.md).
+
+Stalwart stores a card's properties, not its bytes, and renders the vCard
+version each reader asks for, 3.0 for readers that do not ask. A write is
+therefore read back in the version it was written in before it is reported,
+and undone if the server does not serve it so; a 4.0 result says in
+`warnings` how 3.0 readers (Apple Contacts) receive the card. An update
+without `version` writes the version those readers see unless the data cannot
+live there. `list_contacts`
+and `search_contacts` take an optional `version` for the rendering returned.
+[docs/vcard-inventory.md](vcard-inventory.md) lists every property and
+parameter of both RFCs with its handling, and how versions behave on the server.
