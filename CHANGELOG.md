@@ -16,6 +16,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Changed
 
+- The server is compiled for speed instead of size, so requests need less computing time and the program is larger.
 - `list_contacts`, `search_contacts` and `sync_contacts` fetch up to four groups of ten cards at a time instead of one after the other.
 - `upcoming_birthdays` returns `unreadable_books`, the number of address books that could not be read.
 - On a vCard 3.0 card, a related person with several types, or with a type that differs from the label, is refused by name.
