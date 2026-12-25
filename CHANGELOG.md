@@ -3,7 +3,7 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
-## Unreleased
+## [0.6.0] - 2026-12-25
 
 ### Before you upgrade
 
