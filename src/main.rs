@@ -480,6 +480,95 @@ mod tests {
             .to_owned()
     }
 
+    /// Calls one tool in a new session, against the DAV server at `dav`, and
+    /// returns the whole answer.
+    pub async fn call_tool(dav: &str, name: &str, arguments: serde_json::Value) -> String {
+        let mut config = test_config();
+        config.stalwart_dav_base_url = dav.to_owned();
+        let router = router(config);
+        let session = open_session(&router).await;
+        let initialized = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        mcp_request(&router, TEST_BEARER, "POST", Some(&session), initialized).await;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        });
+        let response = mcp_request(
+            &router,
+            TEST_BEARER,
+            "POST",
+            Some(&session),
+            call.to_string(),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_book_without_read_does_not_fail_a_call_over_all_books() {
+        use crate::fake_stalwart::{FakeStalwart, OWNER_PRIVILEGES, READ_PRIVILEGES};
+
+        // A book without `read` is left out. One that is refused although it
+        // was listed as readable (a share just revoked) makes the answer
+        // incomplete.
+        for (privileges, complete) in [(&["write-content"][..], true), (READ_PRIVILEGES, false)] {
+            let fake = FakeStalwart::start(crate::vcard::Version::V3, true).await;
+            fake.with(|state| {
+                state.add_book(
+                    "/dav/card/u/default/",
+                    "Contacts",
+                    "/dav/pal/u/",
+                    OWNER_PRIVILEGES,
+                    false,
+                );
+                state.add_book(
+                    "/dav/card/o/team/",
+                    "Team",
+                    "/dav/pal/o/",
+                    privileges,
+                    false,
+                );
+                state.seed(
+                    "/dav/card/u/default/a.vcf",
+                    "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:Ada\r\nBDAY:1990-11-01\r\nEND:VCARD\r\n",
+                );
+                state.forbidden_prefix = Some("/dav/card/o/".to_owned());
+            });
+            let dav = fake.server.uri();
+            let found =
+                call_tool(&dav, "search_contacts", serde_json::json!({"query": "Ada"})).await;
+            assert!(found.contains(r#""full_name":"Ada""#), "{found}");
+            assert!(
+                found.contains(&format!(r#""complete":{complete}"#)),
+                "{found}"
+            );
+            let birthdays = serde_json::json!({"reference_date": "2026-10-31"});
+            let found = call_tool(&dav, "upcoming_birthdays", birthdays).await;
+            assert!(found.contains(r#""full_name":"Ada""#), "{found}");
+            assert!(
+                found.contains(&format!(r#""unreadable_books":{}"#, u8::from(!complete))),
+                "{found}"
+            );
+            // Asked for by name, the refusal is the answer.
+            for (tool, arguments) in [
+                (
+                    "search_contacts",
+                    serde_json::json!({"query": "Ada", "addressbook_href": "/dav/card/o/team/"}),
+                ),
+                (
+                    "upcoming_birthdays",
+                    serde_json::json!({"addressbook_href": "/dav/card/o/team/"}),
+                ),
+            ] {
+                let refused = call_tool(&dav, tool, arguments).await;
+                assert!(refused.contains("not shared with you"), "{refused}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_session_is_refused_to_another_user() {
         let router = router(test_config());
@@ -1078,7 +1167,34 @@ mod log_hygiene_tests {
 
         assert!(answer.contains(SENTINEL), "the tool must fail: {answer}");
         let text = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
-        assert!(text.contains("get_contact"), "no audit line:\n{text}");
+        // The token carries no email; the line must still name the user.
+        let user = crate::audit::identity_hash("test-subject");
+        assert!(
+            text.lines()
+                .any(|line| line.contains("get_contact") && line.contains(&user)),
+            "no audit line with the user:\n{text}"
+        );
         assert!(!text.contains(SENTINEL), "sentinel in the log:\n{text}");
+    }
+
+    #[tokio::test]
+    async fn the_body_of_a_dav_401_stays_out_of_the_log() {
+        let _capture = capture_lock().await;
+        let cap = Capture::default();
+        let sub = tracing_subscriber::registry()
+            .with(EnvFilter::new(DEFAULT_LOG_FILTER))
+            .with(fmt::layer().with_writer(cap.clone()));
+        let _guard = tracing::subscriber::set_default(sub);
+
+        let dav = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(401).set_body_string(SENTINEL))
+            .mount(&dav)
+            .await;
+        super::tests::call_tool(&dav.uri(), "whoami", serde_json::json!({})).await;
+
+        let text = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("rejected bearer"), "no 401 line:\n{text}");
+        assert!(!text.contains(SENTINEL), "body in the log:\n{text}");
     }
 }

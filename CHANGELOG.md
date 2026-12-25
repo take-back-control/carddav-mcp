@@ -3,6 +3,34 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
+## Unreleased
+
+### Before you upgrade
+
+- `user_hash` in the audit log and in traces is now derived from the user id (`sub`) instead of the email address, so it differs from the one in older entries.
+
+### Security
+
+- The audit log names the user of every tool call. Without an email address in the access token, the field was missing.
+- When the CardDAV server rejects a token, its answer is no longer written to the log.
+
+### Changed
+
+- `list_contacts`, `search_contacts` and `sync_contacts` fetch up to four groups of ten cards at a time instead of one after the other.
+- `upcoming_birthdays` returns `unreadable_books`, the number of address books that could not be read.
+- On a vCard 3.0 card, a related person with several types, or with a type that differs from the label, is refused by name.
+
+### Fixed
+
+- Updating a contact no longer drops relation types or parameters of a related person when the server returns vCard 4.0 data as 3.0.
+- The text that stands in for an embedded photo, logo or key can no longer be written back over the data.
+- `list_contacts` and `upcoming_birthdays` refuse an href that is not an address book, such as the address-book home, instead of reporting an empty one.
+- Emails, phones and other entries sent back unchanged to `update_contact` keep their stored form: `tel:` addresses, extensions, Apple labels and parameters.
+- A search or birthday list over all address books skips books without read access instead of failing. `complete` or `unreadable_books` shows when a book was refused.
+- The server starts on Kubernetes pods with an IPv6 address.
+- A double quote in a parameter value is refused on a vCard 3.0 card instead of producing an invalid line.
+- `/metrics` lists `carddav_mcp_initialize_rejected_total` from the start, so an alert sees the first rejection.
+
 ## [0.5.0] - 2026-12-23
 
 ### Before you upgrade

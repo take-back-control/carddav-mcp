@@ -741,4 +741,27 @@ mod tests {
             error.message
         );
     }
+
+    #[tokio::test]
+    async fn a_home_is_refused_not_listed_as_an_empty_book() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        seed(&fake, BOOK, 0..3);
+        fake.with(|state| {
+            state.add_book(
+                BOOK,
+                "Contacts",
+                "/dav/pal/u/",
+                crate::fake_stalwart::OWNER_PRIVILEGES,
+                false,
+            );
+        });
+        let error = list_page(&fake.client(), TOKEN, "/dav/card/u/", None, 10, None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("not an address book"),
+            "{}",
+            error.message
+        );
+    }
 }

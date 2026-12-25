@@ -45,6 +45,11 @@ succeed is, for grants made over DAV, `write` in `privileges`.
 | `create_contact`, `update_contact` | `read` and `write-content` |
 | `delete_contact` | `read` and `write` |
 
+Without an `addressbook_href`, `search_contacts` and `upcoming_birthdays` read
+every book that grants `read`. A book the server refuses after listing it is
+skipped, and the answer says so: `complete` is false, or `unreadable_books`
+counts it.
+
 Contact tools take a shared book's hrefs unchanged; nothing in this server is
 configured per share. Stalwart applies the ACL to every request this server
 forwards, with the caller's own bearer.

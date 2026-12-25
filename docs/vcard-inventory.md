@@ -21,7 +21,7 @@ Three interfaces sit on top of one lossless model (`src/vcard/mod.rs`):
 | --- | --- |
 | field omitted | property untouched, byte for byte (folding and line ends aside) |
 | field `null`, or `""` / `[]` | every instance of the owned property removed |
-| field set | every instance of the owned property replaced, at the position of the first one |
+| field set | every instance of the owned property replaced, at the position of the first one; an entry of `emails`, `phones`, `impp` or `urls` that equals a stored one keeps the stored property with all its parameters |
 | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes` | that component of `N` only; other components kept |
 | `organization`, `organization_units` | that part of `ORG` only; `organization: null` removes `ORG` |
 | `set_properties` | every stored instance of each listed name replaced by the listed ones; rendered as RFC 6350 and converted to the card's version like a typed field (`PREF=1` becomes `TYPE=PREF` on 3.0, `GENDER` is refused), 3.0-only names written as given on a 3.0 card. Replacement is keyed on the name the caller wrote, with the same stored aliases a typed field owns (`RELATED` also replaces `X-ABRELATEDNAMES`, `ANNIVERSARY` the Anniversary-labelled `X-ABDATE`, `KIND`/`MEMBER` their `X-ADDRESSBOOKSERVER-` forms, `ADR` its `X-ABADR`); companions the conversion produces ride along and never replace anything. `FN` may not be empty, sizes are capped as for typed fields, embedded media must be base64 |
@@ -116,12 +116,12 @@ Typed: the input/output field, or `properties` when there is none.
 | `FN` | text | `full_name` | same | Required on create; cannot be cleared. |
 | `N` | structured(5) | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes`; read also `name` | same | Always written on create (RFC 2426 requires it). `SORT-AS` ↔ `SORT-STRING`. |
 | `NICKNAME` | list | `nicknames` | same | |
-| `PHOTO` | raw | `photo` (`uri` or `data_base64` + `media_type`) | `ENCODING=b;TYPE=JPEG` ↔ `data:image/jpeg;base64,` | `MEDIATYPE` ↔ `TYPE`. Read reports `inline_bytes`; in `properties` embedded data is replaced by `<N base64 bytes omitted>`; no tool returns the bytes. |
+| `PHOTO` | raw | `photo` (`uri` or `data_base64` + `media_type`) | `ENCODING=b;TYPE=JPEG` ↔ `data:image/jpeg;base64,` | `MEDIATYPE` ↔ `TYPE`. Read reports `inline_bytes`; in `properties` embedded data is replaced by `<N base64 bytes omitted>`; no tool returns the bytes, and writing that placeholder back is refused. |
 | `BDAY` | raw | `birthday` (`YYYY-MM-DD` or `--MM-DD`) | `1996-04-15`; year-less as `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15` | 4.0 writes basic ISO `19960415` / `--0415`. Read normalizes both. `VALUE=text` is not a date. A stored time part upgrades to basic form (`19960415T090000Z`) and is **refused** downgrading. |
 | `ANNIVERSARY` | raw | `anniversary` | `itemN.X-ABDATE` + `itemN.X-ABLabel:_$!<Anniversary>!$_` | Only the Anniversary-labelled `X-ABDATE` is removed or replaced; other `X-ABDATE` stay, though `anniversary` and a `set_properties` entry for `X-ABDATE` in one call are refused as a conflict. A time part is **refused** downgrading. |
 | `GENDER` | structured(2) | `gender` (`sex`, `identity`) | **refused** | |
 | `ADR` | structured(7) | `addresses` | same | `LABEL` parameter ↔ grouped `LABEL` property, text moved verbatim (RFC 6350 §6.3.1 keeps `\n` escapes inside the parameter). `country_code` is `X-ABADR`. `label` is `X-ABLabel`. |
-| `TEL` | text (`VALUE=uri` → raw) | `phones` (`value`, `types`, `preferred`, `label`) | same | `PREF=1` ↔ `TYPE=PREF`. Values are written as given, no `tel:` is added. Downgrading a `VALUE=uri` phone keeps the number, drops `tel:` and writes `;ext=102` as ` ext. 102`. |
+| `TEL` | text (`VALUE=uri` → raw) | `phones` (`value`, `types`, `preferred`, `label`) | same | `PREF=1` ↔ `TYPE=PREF`. A value starting with `tel:` is written as `VALUE=uri`; no `tel:` is added to others. Downgrading a `VALUE=uri` phone keeps the number, drops `tel:` and writes `;ext=102` as ` ext. 102`. |
 | `EMAIL` | text | `emails` | `TYPE=INTERNET` added | `INTERNET` dropped on upgrade (RFC 2426 default). |
 | `IMPP` | raw | `impp` | same (RFC 4770) | |
 | `LANG` | raw | `languages` | **refused** | `PREF=n` is the list order. |
@@ -132,7 +132,7 @@ Typed: the input/output field, or `properties` when there is none.
 | `LOGO` | raw | `properties` | as `PHOTO` | |
 | `ORG` | structured(n) | `organization`, `organization_units` | same | `SORT-AS` on `ORG` is refused downgrading. |
 | `MEMBER` | raw | `properties` | `X-ADDRESSBOOKSERVER-MEMBER` | |
-| `RELATED` | raw / text | `related` (`value`, `types`, `label`, `uri`) | `itemN.X-ABRELATEDNAMES` + `itemN.X-ABLabel` | Text relations convert; URI relations are refused downgrading. Types ↔ Apple labels: parent, sibling, child, spouse, sweetheart (Partner), friend, co-worker/colleague, assistant, manager; neither type nor label gives Apple's `Other`. |
+| `RELATED` | raw / text | `related` (`value`, `types`, `label`, `uri`) | `itemN.X-ABRELATEDNAMES` + `itemN.X-ABLabel` | Text relations with at most one type convert, with parameters such as `LANGUAGE`; a URI relation, several types, or a type that an existing label does not say are **refused** downgrading. Types ↔ Apple labels: parent, sibling, child, spouse, sweetheart (Partner), friend, co-worker/colleague, assistant, manager; neither type nor label gives Apple's `Other`. |
 | `CATEGORIES` | list | `categories` | same | |
 | `NOTE` | text | `note` | same | |
 | `PRODID` | text | read only (`properties`) | same | `-//carddav-mcp//EN` on create. |
@@ -171,14 +171,14 @@ Typed: the input/output field, or `properties` when there is none.
 | 3.0 `ENCODING=b` | ↔ `data:` URI on media; any other encoding refused upgrading |
 | 3.0 `CHARSET` | dropped upgrading (UTF-8 is mandatory in both) |
 | 3.0 `CONTEXT` | **refused** upgrading |
-| RFC 6868 `^` escapes | vCard 4.0 only: decoded on read, encoded on write. A 3.0 parameter value is byte for byte, with line breaks removed on write. |
+| RFC 6868 `^` escapes | vCard 4.0 only: decoded on read, encoded on write. A 3.0 parameter value is byte for byte, with line breaks removed on write; one with a double quote is **refused** in `set_properties` and downgrading, because 3.0 cannot escape it. |
 | quoting | original quoting preserved; values containing `;` `,` `:` are quoted |
 
 ## Apple extensions
 
 | Property | Handling |
 | --- | --- |
-| `itemN.X-ABLabel` | Read as `label` of the property sharing its group, built-in form `_$!<Spouse>!$_` decoded. Written when a typed entry carries `label`. Removed with the last property of its group. |
+| `itemN.X-ABLabel` | Read as `label` of the property sharing its group, built-in form `_$!<Spouse>!$_` decoded. Written when a typed entry carries `label`; a label the card already had keeps its stored form. Removed with the last property of its group. |
 | `itemN.X-ABADR` | `country_code` on `addresses`; written lower-case. Companion like `X-ABLabel`. |
 | `X-ABRELATEDNAMES` | `related` in 3.0 (see `RELATED`). |
 | `X-ABDATE` | `anniversary` when labelled Anniversary; otherwise `properties`. |

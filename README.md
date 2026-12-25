@@ -96,7 +96,7 @@ not implemented.
 | `CARDDAV_MCP_STALWART_AUDIENCE` | no | the resource URL | Absolute resource indicator Stalwart accepts |
 | `CARDDAV_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Public HTTP listener |
 | `CARDDAV_MCP_METRICS_BIND_ADDR` | no | `127.0.0.1:9090`, or `<POD_IP>:9090` | Prometheus listener; keep it internal |
-| `POD_IP` | no | — | Kubernetes pod IP; used for the metrics listener when the variable above is unset |
+| `POD_IP` | no | — | Kubernetes pod IP (IPv4 or IPv6); used for the metrics listener when the variable above is unset |
 | `CARDDAV_MCP_RATE_LIMIT_READS_PER_MIN` | no | `60` | Per-identity read quota |
 | `CARDDAV_MCP_RATE_LIMIT_WRITES_PER_MIN` | no | `30` | Per-identity write quota |
 | `CARDDAV_MCP_DAV_MAX_RESPONSE_BYTES` | no | `8388608` | Largest DAV response body accepted |

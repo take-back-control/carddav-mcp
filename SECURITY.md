@@ -2,9 +2,7 @@
 
 ## Supported versions
 
-Only the newest tagged release receives security fixes. Versions older than
-`0.1.1` are unsupported because they lack request-amplification and memory-bound
-protections added after the initial release.
+Only the newest tagged release receives security fixes.
 
 ## Reporting a vulnerability
 

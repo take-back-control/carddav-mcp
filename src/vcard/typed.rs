@@ -12,7 +12,7 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
 use super::registry::{self, ValueKind, apple};
-use super::{PropertyValue, VCard, VcardError, Version, syntax};
+use super::{PropertyValue, VCard, VcardError, Version, convert, syntax};
 use crate::birthday;
 
 pub const MAX_FIELD_BYTES: usize = 4096;
@@ -20,6 +20,8 @@ pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 pub const MAX_MULTI_VALUES: usize = 64;
 pub const MAX_MEDIA_BYTES: usize = 192 * 1024;
 pub const MAX_EXTRA_PROPERTIES: usize = 128;
+/// Ends the text that stands in for embedded data, `<N base64 bytes omitted>`.
+const OMITTED_SUFFIX: &str = " base64 bytes omitted>";
 
 /// One property, lossless, as the tools read and write it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -53,10 +55,7 @@ impl PropertyView {
         // Embedded media is reported by size only: one photo would fill a
         // model's context, which cannot use the bytes.
         let value = if is_inline_media(property) {
-            PropertyValue::Text(format!(
-                "<{} base64 bytes omitted>",
-                property.value.trim().len()
-            ))
+            PropertyValue::Text(format!("<{}{OMITTED_SUFFIX}", property.value.trim().len()))
         } else {
             property
                 .decode(registry::value_kind(&property.name, version))
@@ -116,6 +115,11 @@ impl PropertyView {
                 )));
             }
             property.set_param(&param_name, values.clone());
+        }
+        if version == Version::V3
+            && let Some(items) = convert::quoted_param(&property)
+        {
+            return Err(VcardError::Unrepresentable { version, items });
         }
         let kind = property_input_kind(&property, registry::value_kind(&name, version));
         property.value = self.value.encode(&name, kind)?;
@@ -402,10 +406,10 @@ pub fn view(card: &VCard) -> ContactView {
 }
 
 fn view_contact_points(card: &VCard, view: &mut ContactView) {
-    view.email_entries = entries(card, "EMAIL", ValueKind::Text, Some("mailto:"));
-    view.phone_entries = entries(card, "TEL", ValueKind::Text, None);
-    view.impp = entries(card, "IMPP", ValueKind::Raw, None);
-    view.urls = entries(card, "URL", ValueKind::Raw, None);
+    view.email_entries = entries_of(card, "EMAIL");
+    view.phone_entries = entries_of(card, "TEL");
+    view.impp = entries_of(card, "IMPP");
+    view.urls = entries_of(card, "URL");
     view.emails = view
         .email_entries
         .iter()
@@ -564,7 +568,13 @@ fn list_values(card: &VCard, name: &str) -> Vec<String> {
         .collect()
 }
 
-fn entries(card: &VCard, name: &str, kind: ValueKind, strip_prefix: Option<&str>) -> Vec<Entry> {
+/// The entries of one contact-point property, in stored order.
+pub fn entries_of(card: &VCard, name: &str) -> Vec<Entry> {
+    let (kind, strip_prefix) = match name {
+        "EMAIL" => (ValueKind::Text, Some("mailto:")),
+        "TEL" => (ValueKind::Text, None),
+        _ => (ValueKind::Raw, None),
+    };
     card.find_all(name)
         .map(|property| {
             let value = match property.decode(kind) {
@@ -1084,6 +1094,11 @@ fn validate_property_view(
             )));
         }
     }
+    if registry::is_media(name) && encoded.value.trim_end().ends_with(OMITTED_SUFFIX) {
+        return Err(VcardError::Invalid(format!(
+            "`set_properties` {name} holds the placeholder for embedded data. The data is not returned, so it cannot be sent back: supply it again, or leave {name} out to keep what is stored"
+        )));
+    }
     if is_inline_media(encoded) {
         let data = encoded
             .value
@@ -1563,5 +1578,24 @@ mod tests {
             value: PropertyValue::Text("x".into()),
         };
         assert!(injected.to_property(Version::V4).is_err());
+    }
+
+    #[test]
+    fn the_placeholder_for_embedded_data_cannot_be_written_back() {
+        let card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:u\r\nFN:A\r\nLOGO:data:image/png;base64,AAAA\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let logo = view(&card)
+            .properties
+            .into_iter()
+            .find(|property| property.name == "LOGO")
+            .unwrap();
+        let patch = ContactPatch {
+            set_properties: vec![logo],
+            ..ContactPatch::default()
+        };
+        let error = validate(&patch, false).unwrap_err().to_string();
+        assert!(error.contains("not returned"), "{error}");
     }
 }

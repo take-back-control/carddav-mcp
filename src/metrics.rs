@@ -38,9 +38,8 @@ use prometheus::{
     register_int_counter_with_registry,
 };
 
-/// Buckets tuned for tool-call latency. A `CardDAV` list is one or two
-/// PROPFIND/REPORT round-trips over the public edge hairpin, so p50 sits
-/// around 50-100 ms and a large address book can reach several seconds.
+/// Buckets for tool-call latency. A call is a few `CardDAV` round trips; one on
+/// a large address book can take several seconds.
 const TOOL_LATENCY_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
@@ -113,6 +112,7 @@ pub fn init() {
     LazyLock::force(&TOOL_LATENCY_SECONDS);
     LazyLock::force(&INTROSPECT_TOTAL);
     LazyLock::force(&INTROSPECT_LATENCY_SECONDS);
+    LazyLock::force(&INITIALIZE_REJECTED_TOTAL);
 }
 
 /// Record a finished tool call.
@@ -201,5 +201,6 @@ mod tests {
             .collect();
         assert!(names.contains(&"carddav_mcp_tool_calls_total"));
         assert!(names.contains(&"carddav_mcp_introspect_total"));
+        assert!(names.contains(&"carddav_mcp_initialize_rejected_total"));
     }
 }

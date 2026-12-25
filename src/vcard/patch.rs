@@ -64,6 +64,10 @@ fn apply_to(card: &mut VCard, patch: &ContactPatch, now: DateTime<Utc>) -> Resul
     let mut ctx = Context {
         version,
         groups: GroupAllocator::for_card(card),
+        labels: card
+            .find_all(apple::LABEL)
+            .map(|property| property.value.clone())
+            .collect(),
         touched: touched_groups,
     };
     apply_identity(card, patch, &mut ctx);
@@ -84,11 +88,13 @@ fn apply_to(card: &mut VCard, patch: &ContactPatch, now: DateTime<Utc>) -> Resul
     Ok(())
 }
 
-/// What every apply step needs: the card's version, fresh groups and the
-/// groups whose companions may need dropping at the end.
+/// What every apply step needs: the card's version, fresh groups, the stored
+/// `X-ABLabel` values and the groups whose companions may need dropping at the
+/// end.
 struct Context {
     version: Version,
     groups: GroupAllocator,
+    labels: Vec<String>,
     touched: Vec<String>,
 }
 
@@ -139,12 +145,20 @@ fn apply_contact_points(
             Patch::Keep => {}
             Patch::Clear => replace(card, &[name], Vec::new(), &mut ctx.touched),
             Patch::Set(entries) => {
+                let mut stored: Vec<(Entry, Property)> = typed::entries_of(card, name)
+                    .into_iter()
+                    .zip(card.find_all(name).cloned())
+                    .collect();
                 let mut properties = Vec::new();
                 for entry in entries {
-                    let entry = entry.clone().into_entry();
-                    properties.extend(entry_properties(name, kind, &entry, &mut ctx.groups));
+                    let entry = normalized_entry(entry.clone().into_entry());
+                    if let Some(property) = take_stored(&mut stored, &entry, ctx.version) {
+                        properties.push(property);
+                        continue;
+                    }
+                    let new = entry_properties(name, kind, &entry, &mut ctx.groups, &ctx.labels);
+                    properties.extend(convert_new(new, ctx.version, &mut ctx.groups)?);
                 }
-                let properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
                 replace(card, &[name], properties, &mut ctx.touched);
             }
         }
@@ -161,7 +175,7 @@ fn apply_contact_points(
         Patch::Set(addresses) => {
             let mut properties = Vec::new();
             for address in addresses {
-                properties.extend(address_properties(address, &mut ctx.groups));
+                properties.extend(address_properties(address, &mut ctx.groups, &ctx.labels));
             }
             let properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
             replace(
@@ -288,7 +302,7 @@ fn apply_attributes(
         Patch::Set(related) => {
             let mut properties = Vec::new();
             for item in related {
-                properties.extend(related_properties(item, &mut ctx.groups));
+                properties.extend(related_properties(item, &mut ctx.groups, &ctx.labels));
             }
             let properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
             replace(
@@ -464,28 +478,70 @@ fn convert_new(
     convert::convert_properties(properties, Version::V4, version, groups)
 }
 
+/// An input entry in the form `typed::entries_of` gives a stored one.
+fn normalized_entry(entry: Entry) -> Entry {
+    Entry {
+        value: entry.value.trim().to_owned(),
+        types: plain_types(&entry.types),
+        preferred: entry.preferred,
+        label: entry
+            .label
+            .map(|label| label.trim().to_owned())
+            .filter(|label| !label.is_empty()),
+    }
+}
+
+/// The stored property that reads as `entry`, so that an entry the caller only
+/// sends back stays as it is. It keeps its group and with it its label.
+fn take_stored(
+    stored: &mut Vec<(Entry, Property)>,
+    entry: &Entry,
+    version: Version,
+) -> Option<Property> {
+    let index = stored.iter().position(|(known, _)| known == entry)?;
+    let (_, mut property) = stored.remove(index);
+    // A rank from 2 on reads as not preferred. In 3.0 it would become
+    // `TYPE=PREF` when no other entry carries a rank.
+    if version == Version::V3 && !entry.preferred {
+        property.remove_param("PREF");
+    }
+    Some(property)
+}
+
 fn entry_properties(
     name: &str,
     kind: registry::ValueKind,
     entry: &Entry,
     groups: &mut GroupAllocator,
+    labels: &[String],
 ) -> Vec<Property> {
+    let is_tel_uri = name == "TEL"
+        && entry
+            .value
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case("tel:"));
     let value = match kind {
-        registry::ValueKind::Text => syntax::escape_text(entry.value.trim()),
-        _ => syntax::strip_line_breaks(entry.value.trim()),
+        registry::ValueKind::Text if !is_tel_uri => syntax::escape_text(&entry.value),
+        _ => syntax::strip_line_breaks(&entry.value),
     };
     let mut property = Property::new(name, value);
+    if is_tel_uri {
+        property.set_param("VALUE", vec!["uri".to_owned()]);
+    }
     apply_entry_params(&mut property, &entry.types, entry.preferred);
-    with_label(property, entry.label.as_deref(), groups)
+    with_label(property, entry.label.as_deref(), groups, labels)
 }
 
-fn apply_entry_params(property: &mut Property, types: &[String], preferred: bool) {
-    let types: Vec<String> = types
+fn plain_types(types: &[String]) -> Vec<String> {
+    types
         .iter()
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty() && value != "pref")
-        .collect();
-    property.set_param("TYPE", types);
+        .collect()
+}
+
+fn apply_entry_params(property: &mut Property, types: &[String], preferred: bool) {
+    property.set_param("TYPE", plain_types(types));
     if preferred {
         property.set_param("PREF", vec!["1".to_owned()]);
     }
@@ -496,6 +552,7 @@ fn with_label(
     mut property: Property,
     label: Option<&str>,
     groups: &mut GroupAllocator,
+    labels: &[String],
 ) -> Vec<Property> {
     match label.map(str::trim).filter(|label| !label.is_empty()) {
         Some(label) => {
@@ -503,14 +560,28 @@ fn with_label(
             property.group = Some(group.clone());
             vec![
                 property,
-                Property::new(apple::LABEL, syntax::escape_text(label)).with_group(Some(group)),
+                Property::new(apple::LABEL, label_value(label, labels)).with_group(Some(group)),
             ]
         }
         None => vec![property],
     }
 }
 
-fn address_properties(address: &Address, groups: &mut GroupAllocator) -> Vec<Property> {
+/// The value to store for `label`. Labels are returned without Apple's
+/// `_$!<...>!$_`, so one the card already had gets its stored form back.
+fn label_value(label: &str, labels: &[String]) -> String {
+    labels
+        .iter()
+        .find(|stored| apple::decode_label(&syntax::unescape_text(stored)) == label)
+        .cloned()
+        .unwrap_or_else(|| syntax::escape_text(label))
+}
+
+fn address_properties(
+    address: &Address,
+    groups: &mut GroupAllocator,
+    labels: &[String],
+) -> Vec<Property> {
     let components = [
         &address.po_box,
         &address.extended,
@@ -544,7 +615,7 @@ fn address_properties(address: &Address, groups: &mut GroupAllocator) -> Vec<Pro
         .filter(|label| !label.is_empty())
     {
         properties.push(
-            Property::new(apple::LABEL, syntax::escape_text(label)).with_group(Some(group.clone())),
+            Property::new(apple::LABEL, label_value(label, labels)).with_group(Some(group.clone())),
         );
     }
     if let Some(code) = &address.country_code {
@@ -556,7 +627,11 @@ fn address_properties(address: &Address, groups: &mut GroupAllocator) -> Vec<Pro
     properties
 }
 
-fn related_properties(related: &Related, groups: &mut GroupAllocator) -> Vec<Property> {
+fn related_properties(
+    related: &Related,
+    groups: &mut GroupAllocator,
+    labels: &[String],
+) -> Vec<Property> {
     let value = related.value.trim();
     let mut property = if related.uri {
         Property::new("RELATED", syntax::strip_line_breaks(value))
@@ -572,7 +647,7 @@ fn related_properties(related: &Related, groups: &mut GroupAllocator) -> Vec<Pro
         .filter(|value| !value.is_empty())
         .collect();
     property.set_param("TYPE", types);
-    with_label(property, related.label.as_deref(), groups)
+    with_label(property, related.label.as_deref(), groups, labels)
 }
 
 fn media_property(name: &str, media: &Media) -> Property {
@@ -1518,5 +1593,85 @@ mod tests {
         assert_eq!(plain.into_entry().value, "a@b.test");
         let gender: Gender = serde_json::from_str(r#"{"sex": "M"}"#).unwrap();
         assert_eq!(gender.identity, "");
+    }
+
+    #[test]
+    fn a_double_quote_in_a_parameter_is_refused_on_a_3_0_card() {
+        for name in ["X-A", "SORT-STRING"] {
+            let patch = patch_json(&format!(
+                r#"{{"set_properties": [{{"name": "{name}", "params": {{"X-P": ["5\" disk"]}}, "value": "hello"}}]}}"#
+            ));
+            let error = apply(&mut apple(), &patch, now()).unwrap_err().to_string();
+            assert!(error.contains(&format!("X-P on {name}")), "{error}");
+        }
+        let patch = patch_json(
+            r#"{"set_properties": [{"name": "X-A", "params": {"X-P": ["5\" disk"]}, "value": "hello"}]}"#,
+        );
+        let mut card = VCard::parse(fixtures::RFC_V4).unwrap();
+        apply(&mut card, &patch, now()).unwrap();
+        assert!(card.serialize().contains("X-A;X-P=5^' disk:hello"));
+    }
+
+    /// What `update_contact` tells callers to do to add a phone.
+    fn add_phone(card: &VCard, version: Option<Version>) -> VCard {
+        let mut entries = serde_json::to_value(typed::view(card).phone_entries).unwrap();
+        entries
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"value": "+1 202 555 0100", "preferred": true}));
+        let mut patch = patch_json(&serde_json::json!({ "phones": entries }).to_string());
+        patch.version = version;
+        let mut card = card.clone();
+        apply(&mut card, &patch, now()).unwrap();
+        card
+    }
+
+    #[test]
+    fn resent_entries_keep_their_stored_form() {
+        const STORED: &str = "TEL;VALUE=uri;TYPE=work;PREF=2:tel:+1-418-656-9254;ext=102\r\nitem1.TEL:+1 202 555 0101\r\nitem1.X-ABLabel:_$!<HomeFAX>!$_\r\n";
+        let card = |version| {
+            VCard::parse(&format!(
+                "BEGIN:VCARD\r\nVERSION:{version}\r\nUID:u\r\nFN:A\r\n{STORED}END:VCARD\r\n"
+            ))
+            .unwrap()
+        };
+        let four = add_phone(&card("4.0"), None).serialize();
+        assert!(
+            four.contains("\r\nTEL;VALUE=uri;TYPE=work;PREF=2:tel:+1-418-656-9254;ext=102\r\n"),
+            "{four}"
+        );
+        assert!(four.contains("\r\nitem1.TEL:+1 202 555 0101\r\n"), "{four}");
+        assert!(
+            four.contains("\r\nitem1.X-ABLabel:_$!<HomeFAX>!$_\r\n"),
+            "{four}"
+        );
+        assert_eq!(four.matches("X-ABLabel").count(), 1);
+
+        // 3.0 has no ranks: a stored PREF=2 must not turn into "preferred".
+        for three in [
+            add_phone(&card("3.0"), None),
+            add_phone(&card("4.0"), Some(Version::V3)),
+        ] {
+            let preferred: Vec<bool> = typed::view(&three)
+                .phone_entries
+                .iter()
+                .map(|entry| entry.preferred)
+                .collect();
+            assert_eq!(preferred, [false, false, true], "{}", three.serialize());
+        }
+    }
+
+    #[test]
+    fn a_tel_uri_is_written_as_a_uri_and_as_a_number_in_3_0() {
+        let patch = patch_json(r#"{"phones": ["tel:+1-418-656-9254;ext=102"]}"#);
+        let mut four = VCard::parse(fixtures::RFC_V4).unwrap();
+        apply(&mut four, &patch, now()).unwrap();
+        assert!(
+            four.serialize()
+                .contains("\r\nTEL;VALUE=uri:tel:+1-418-656-9254;ext=102\r\n")
+        );
+        let mut three = apple();
+        apply(&mut three, &patch, now()).unwrap();
+        assert_eq!(three.find("TEL").unwrap().value, "+1-418-656-9254 ext. 102");
     }
 }

@@ -221,19 +221,24 @@ impl Config {
 }
 
 /// Resolve the metrics listener bind address. Priority: explicit env →
-/// `{POD_IP}:9090` → `127.0.0.1:9090`. Never returns `0.0.0.0` by default.
+/// `POD_IP` with port 9090 → `127.0.0.1:9090`. Never returns `0.0.0.0` by default.
 /// On the pod IP, `kubectl port-forward` cannot reach it: that dials
 /// `127.0.0.1` inside the pod.
 fn resolve_metrics_bind_addr(
     explicit_addr: Option<&str>,
     pod_ip: Option<&str>,
 ) -> Result<SocketAddr> {
-    let addr_str: String = explicit_addr.map_or_else(
-        || pod_ip.map_or_else(|| "127.0.0.1:9090".to_owned(), |ip| format!("{ip}:9090")),
-        str::to_owned,
-    );
-    SocketAddr::from_str(&addr_str)
-        .with_context(|| format!("invalid {ENV_METRICS_BIND_ADDR}: {addr_str}"))
+    if let Some(addr) = explicit_addr {
+        return SocketAddr::from_str(addr)
+            .with_context(|| format!("invalid {ENV_METRICS_BIND_ADDR}: {addr}"));
+    }
+    let ip = pod_ip.unwrap_or("127.0.0.1");
+    let addr = ip
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .with_context(|| format!("invalid {ENV_POD_IP}: {ip}"))?;
+    Ok(SocketAddr::new(addr, 9090))
 }
 
 fn require_env(key: &str) -> Result<String> {
@@ -434,5 +439,19 @@ mod tests {
             resolve_metrics_bind_addr(None, None).unwrap().to_string(),
             "127.0.0.1:9090"
         );
+    }
+
+    #[test]
+    fn metrics_bind_accepts_an_ipv6_pod_ip_and_names_a_bad_one() {
+        for pod_ip in ["fd00::1", "[fd00::1]"] {
+            assert_eq!(
+                resolve_metrics_bind_addr(None, Some(pod_ip))
+                    .unwrap()
+                    .to_string(),
+                "[fd00::1]:9090"
+            );
+        }
+        let error = resolve_metrics_bind_addr(None, Some("pod")).unwrap_err();
+        assert!(error.to_string().contains("POD_IP"), "{error}");
     }
 }

@@ -40,7 +40,7 @@ pub fn token_hash(token: &str) -> String {
     hex::encode(&digest[..8])
 }
 
-/// Stable pseudonymous identity id (email/sub) for logs and traces:
+/// Stable pseudonymous id of a user (the token's `sub`) for logs and traces:
 /// 16 hex chars of domain-separated SHA-256.
 #[must_use]
 pub fn identity_hash(identity: &str) -> String {

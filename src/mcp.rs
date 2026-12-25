@@ -390,6 +390,7 @@ fn birthdays_result(
         contacts_scanned: scan.scanned,
         unparseable_birthdays: scan.unparseable_birthdays,
         unparseable_cards: scan.unparseable_cards,
+        unreadable_books: scan.unreadable_books,
     }
 }
 
@@ -426,18 +427,20 @@ pub struct UpcomingBirthdaysResult {
     /// Cards examined across every address book searched.
     pub contacts_scanned: usize,
     /// Cards carrying a `BDAY` this server could not parse. They are omitted
-    /// from `birthdays` rather than failing the call, so a non-zero count here
-    /// is the only signal that the answer is incomplete.
+    /// from `birthdays` rather than failing the call. A non-zero count here or
+    /// in the two fields below means that the answer is incomplete.
     pub unparseable_birthdays: usize,
     /// Cards that are not parseable vCards at all, also omitted.
     pub unparseable_cards: usize,
+    /// Address books that could no longer be read, also omitted.
+    pub unreadable_books: usize,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ContactsResult {
     pub contacts: Vec<ContactSummary>,
-    /// False when `limit` was reached and more contacts may match: raise
-    /// `limit` or narrow the query.
+    /// False when more contacts may match: `limit` was reached (raise it or
+    /// narrow the query), or an address book could no longer be read.
     pub complete: bool,
 }
 
@@ -552,7 +555,7 @@ impl CardDavMcpService {
         let identity = identity_from_ctx(&ctx);
         let user = identity
             .as_ref()
-            .and_then(|value| value.email.clone())
+            .map(|value| value.user_id.clone())
             .unwrap_or_default();
         let span = make_tool_span("whoami", &user, None);
         let mut result = async {
@@ -595,7 +598,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let span = make_tool_span("list_address_books", &user, None);
         let mut count = None;
@@ -656,7 +659,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.addressbook_href.clone();
         let span = make_tool_span("list_contacts", &user, Some(&resource));
@@ -710,7 +713,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.addressbook_href.clone();
         let span = make_tool_span("upcoming_birthdays", &user, resource.as_deref());
@@ -730,24 +733,21 @@ impl CardDavMcpService {
                 None => Utc::now().date_naive(),
             };
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let hrefs = if let Some(href) = &params.addressbook_href {
-                vec![href.clone()]
-            } else {
-                self.carddav
-                    .list_address_books(&token.0)
-                    .await
-                    .map_err(map_carddav_err)?
-                    .into_iter()
-                    .map(|book| book.href)
-                    .collect()
-            };
-
             // Birthday fields only, a page at a time: whole cards with
             // photos exceed the response cap (see `birthday_scan`).
-            let scan =
-                birthday_scan::scan_books(&self.carddav, &token.0, &hrefs, today, params.days)
-                    .await
-                    .map_err(map_carddav_err)?;
+            let scan = async {
+                let client = &self.carddav;
+                if let Some(href) = &params.addressbook_href {
+                    let mut scan = birthday_scan::Scan::default();
+                    birthday_scan::scan_book(client, &token.0, href, today, params.days, &mut scan)
+                        .await?;
+                    return Ok(scan);
+                }
+                let hrefs = client.readable_books(&token.0).await?;
+                birthday_scan::scan_books(client, &token.0, &hrefs, today, params.days).await
+            }
+            .await
+            .map_err(map_carddav_err)?;
             let result = birthdays_result(scan, today, params.days);
             count = Some(result.birthdays.len());
             structured_result(&result)
@@ -784,7 +784,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.addressbook_href.clone();
         let span = make_tool_span("search_contacts", &user, resource.as_deref());
@@ -800,12 +800,9 @@ impl CardDavMcpService {
                 vec![href.clone()]
             } else {
                 self.carddav
-                    .list_address_books(&token.0)
+                    .readable_books(&token.0)
                     .await
                     .map_err(map_carddav_err)?
-                    .into_iter()
-                    .map(|book| book.href)
-                    .collect()
             };
             let mut contacts = Vec::new();
             let mut complete = true;
@@ -815,11 +812,19 @@ impl CardDavMcpService {
                     complete = false;
                     break;
                 }
-                let (matches, all) = self
+                let (matches, all) = match self
                     .carddav
                     .search_contacts(&token.0, &href, &params.query, params.version, left)
                     .await
-                    .map_err(map_carddav_err)?;
+                {
+                    Err(error)
+                        if params.addressbook_href.is_none() && error.is_unreadable_book() =>
+                    {
+                        complete = false;
+                        continue;
+                    }
+                    result => result.map_err(map_carddav_err)?,
+                };
                 complete &= all;
                 contacts.extend(matches.into_iter().map(contact_summary));
             }
@@ -858,7 +863,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.addressbook_href.clone();
         let span = make_tool_span("create_contact", &user, Some(&resource));
@@ -907,7 +912,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.contact_href.clone();
         let span = make_tool_span("update_contact", &user, Some(&resource));
@@ -957,7 +962,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.contact_href.clone();
         let span = make_tool_span("get_contact", &user, Some(&resource));
@@ -1005,7 +1010,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.addressbook_href.clone();
         let span = make_tool_span("sync_contacts", &user, Some(&resource));
@@ -1059,7 +1064,7 @@ impl CardDavMcpService {
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let started = Instant::now();
         let user = identity_from_ctx(&ctx)
-            .and_then(|identity| identity.email)
+            .map(|identity| identity.user_id)
             .unwrap_or_default();
         let resource = params.contact_href.clone();
         let span = make_tool_span("delete_contact", &user, Some(&resource));
@@ -1356,6 +1361,7 @@ mod tests {
             scanned: 400,
             unparseable_birthdays: 2,
             unparseable_cards: 1,
+            unreadable_books: 1,
         };
         let result = birthdays_result(scan, today, 3);
         let rows: Vec<(&str, &str, &str, Option<i32>)> = result
@@ -1384,6 +1390,7 @@ mod tests {
         assert_eq!(result.contacts_scanned, 400);
         assert_eq!(result.unparseable_birthdays, 2);
         assert_eq!(result.unparseable_cards, 1);
+        assert_eq!(result.unreadable_books, 1);
     }
 
     #[test]

@@ -38,7 +38,9 @@
 use rmcp::ErrorData;
 use serde::{Deserialize, Serialize};
 
-use crate::carddav_client::{CardDavClient, ContactRef, DavContact, SyncReport};
+use crate::carddav_client::{
+    CardDavClient, ContactRef, DavContact, SyncReport, not_an_addressbook,
+};
 use crate::contact_page::{MAX_PAGE, book_key};
 use crate::contact_write::map_carddav_err;
 use crate::vcard::Version;
@@ -286,9 +288,7 @@ pub async fn sync_page(
             .map_err(map_carddav_err)?
     {
         return Err(ErrorData::invalid_params(
-            format!(
-                "{book_href} is not an address book this account can read; take hrefs from list_address_books"
-            ),
+            not_an_addressbook(book_href),
             None,
         ));
     }

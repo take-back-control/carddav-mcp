@@ -96,6 +96,8 @@ const RESOURCETYPE_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// Whole cards per `REPORT`: a response with many photos exceeds the cap.
 const MULTIGET_CHUNK: usize = 10;
+/// `REPORT`s of one call that run at the same time.
+const MULTIGET_CONCURRENCY: usize = 4;
 
 /// RFC 6352 §8.7 `addressbook-multiget`: the named members, each rendered as
 /// `address_data` says.
@@ -153,6 +155,14 @@ pub enum CardDavError {
     Upstream { status: u16 },
     #[error("invalid CardDAV XML: {0}")]
     Xml(String),
+}
+
+impl CardDavError {
+    /// The book cannot be read, though other books may be: a share revoked
+    /// after the books were listed.
+    pub const fn is_unreadable_book(&self) -> bool {
+        matches!(self, Self::Forbidden | Self::NotFound)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -485,6 +495,21 @@ impl CardDavClient {
         Ok(books)
     }
 
+    /// The hrefs of every address book the caller may read, for a call that
+    /// names none.
+    pub async fn readable_books(&self, token: &str) -> Result<Vec<String>, CardDavError> {
+        let books = self.list_address_books(token).await?;
+        Ok(books
+            .into_iter()
+            .filter(|book| {
+                book.privileges
+                    .iter()
+                    .any(|privilege| privilege == "read" || privilege == "all")
+            })
+            .map(|book| book.href)
+            .collect())
+    }
+
     /// Whether `href` names an address book the caller may read, from one
     /// `PROPFIND` with `Depth: 0`. A book the caller has no right to is a 404
     /// or 403 from Stalwart, which arrive as errors; a collection that is not
@@ -619,6 +644,7 @@ impl CardDavClient {
         // and a caller may well type `@`.
         let book_path = normalize_href(&decoded_path(&book_url));
         let mut ctag = None;
+        let mut is_addressbook = false;
         let mut members = Vec::new();
         let mut outside = 0usize;
         for item in parse_multistatus(&response.body)? {
@@ -637,6 +663,7 @@ impl CardDavClient {
             };
             let path = decoded_path(&url);
             if normalize_href(&path) == book_path {
+                is_addressbook |= item.is_addressbook;
                 if let Some(found) = item.ctag.filter(|ctag| !ctag.is_empty()) {
                     ctag = Some(found);
                 }
@@ -660,6 +687,12 @@ impl CardDavClient {
         if members.is_empty() && outside > 0 {
             return Err(CardDavError::InvalidData(format!(
                 "the server listed {outside} member(s) outside {addressbook_href}; the href does not name the book the server answered for"
+            )));
+        }
+        // A home lists its books, which are no members, and would read as empty.
+        if !is_addressbook {
+            return Err(CardDavError::InvalidData(not_an_addressbook(
+                addressbook_href,
             )));
         }
         Ok(BookListing { ctag, members })
@@ -719,19 +752,26 @@ impl CardDavClient {
         chunks: impl Iterator<Item = &'a [String]>,
         address_data: &str,
     ) -> Result<Vec<DavContact>, CardDavError> {
-        let mut contacts = Vec::new();
+        let mut requests = Vec::new();
         for chunk in chunks {
             let wanted = chunk
                 .iter()
                 .map(|href| self.href_path(href))
                 .collect::<Result<Vec<_>, _>>()?;
             let body = multiget_body(chunk, address_data);
-            let mut answered = self.query_contacts(token, addressbook_href, &body).await?;
-            answered.retain(|contact| {
-                self.href_path(&contact.href)
-                    .is_ok_and(|path| wanted.contains(&path))
+            requests.push(async move {
+                let mut answered = self.query_contacts(token, addressbook_href, &body).await?;
+                answered.retain(|contact| {
+                    self.href_path(&contact.href)
+                        .is_ok_and(|path| wanted.contains(&path))
+                });
+                Ok::<_, CardDavError>(answered)
             });
-            contacts.append(&mut answered);
+        }
+        let mut answers = futures::stream::iter(requests).buffered(MULTIGET_CONCURRENCY);
+        let mut contacts = Vec::new();
+        while let Some(answered) = answers.next().await {
+            contacts.append(&mut answered?);
         }
         contacts.sort_by(|a, b| a.href.cmp(&b.href));
         contacts.dedup_by(|a, b| a.href == b.href);
@@ -1038,12 +1078,7 @@ impl CardDavClient {
         // (another account's book, a share without rights) and says nothing
         // about the token, so the token's validation stays.
         if status == StatusCode::UNAUTHORIZED {
-            let snippet = read_prefix(response, ERROR_SNIPPET_BYTES).await;
-            warn!(
-                status = status.as_u16(),
-                body = %String::from_utf8_lossy(&snippet),
-                "Stalwart CardDAV rejected bearer"
-            );
+            warn!(status = status.as_u16(), "Stalwart CardDAV rejected bearer");
             self.evict(token);
             return Err(CardDavError::Unauthorized);
         }
@@ -1120,6 +1155,12 @@ impl CardDavClient {
             },
         );
     }
+}
+
+pub fn not_an_addressbook(href: &str) -> String {
+    format!(
+        "{href} is not an address book this account can read; take hrefs from list_address_books"
+    )
 }
 
 fn ensure_multistatus(status: StatusCode) -> Result<(), CardDavError> {
@@ -2060,5 +2101,43 @@ mod tests {
             client.discovery_insert(key, &discovery);
         }
         assert_eq!(client.discoveries.read().unwrap().len(), DISCOVERY_CAP);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_fetched_with_four_requests_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Each answer waits until four requests are open, so one at a time
+        // never finishes.
+        let open = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let four = Arc::new(tokio::sync::Barrier::new(4));
+        let (open_now, most_seen) = (open.clone(), most.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (open, most, four) = (open_now.clone(), most_seen.clone(), four.clone());
+            async move {
+                most.fetch_max(open.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                four.wait().await;
+                open.fetch_sub(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    r#"<d:multistatus xmlns:d="DAV:"/>"#,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = CardDavClient::new(&origin, None, 1024).unwrap();
+        let hrefs: Vec<String> = (0..80).map(|n| format!("/book/{n}.vcf")).collect();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            client.multiget_contacts("t", "/book/", &hrefs, None),
+        )
+        .await
+        .expect("requests run concurrently")
+        .unwrap();
+        assert_eq!(most.load(Ordering::SeqCst), 4);
     }
 }

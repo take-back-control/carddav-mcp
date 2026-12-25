@@ -56,9 +56,12 @@ pub struct Scan {
     pub unparseable_birthdays: usize,
     /// Cards the server returned that do not parse as a vCard.
     pub unparseable_cards: usize,
+    /// Books the server refused although it had listed them.
+    pub unreadable_books: usize,
 }
 
-/// Scan every book in `book_hrefs`, accumulating one [`Scan`].
+/// Scan every book in `book_hrefs`, accumulating one [`Scan`]. A book that is
+/// refused is counted and does not fail the others.
 pub async fn scan_books(
     client: &CardDavClient,
     token: &str,
@@ -68,7 +71,10 @@ pub async fn scan_books(
 ) -> Result<Scan, CardDavError> {
     let mut scan = Scan::default();
     for href in book_hrefs {
-        scan_book(client, token, href, today, days, &mut scan).await?;
+        match scan_book(client, token, href, today, days, &mut scan).await {
+            Err(error) if error.is_unreadable_book() => scan.unreadable_books += 1,
+            result => result?,
+        }
     }
     Ok(scan)
 }
@@ -628,5 +634,24 @@ mod tests {
         .unwrap();
         assert_eq!(scan.scanned, 2);
         assert_eq!(scan.found.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_home_is_refused_not_scanned_as_an_empty_book() {
+        let fake = book_of_photos(2, 0).await;
+        let mut scan = Scan::default();
+        let result = scan_book(
+            &deployed_client(&fake),
+            TOKEN,
+            "/dav/card/u/",
+            day(2026, 10, 31),
+            7,
+            &mut scan,
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(CardDavError::InvalidData(reason)) if reason.contains("not an address book")),
+            "{result:?}"
+        );
     }
 }

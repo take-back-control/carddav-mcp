@@ -73,7 +73,7 @@ pub async fn bearer_auth(
                 &token_hash,
                 outcome::ACTIVE,
                 started,
-                identity.email.as_deref(),
+                Some(&identity.user_id),
             );
             if !is_introspect_path {
                 let xff = request

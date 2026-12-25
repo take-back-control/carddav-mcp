@@ -140,19 +140,18 @@ pub fn normalize(card: &VCard) -> Result<VCard, VcardError> {
         return Ok(card.clone());
     }
     // A 3.0 construct converts onto a partner that may itself be clean:
-    // `SORT-STRING` onto `N`, a grouped `LABEL` onto the `ADR` of its group.
+    // `SORT-STRING` onto `N`, a grouped `LABEL` onto the `ADR` of its group. A
+    // 4.0 `RELATED` depends on the `X-ABLabel` of its group in the same way.
     // The partner joins the batch so the pairing rule can find it.
-    if version == Version::V4 {
-        let partners: Vec<usize> = card
-            .properties
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| in_batch[*index])
-            .filter_map(|(_, property)| partner_of(card, property))
-            .collect();
-        for index in partners {
-            in_batch[index] = true;
-        }
+    let partners: Vec<usize> = card
+        .properties
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| in_batch[*index])
+        .filter_map(|(_, property)| partner_of(card, property))
+        .collect();
+    for index in partners {
+        in_batch[index] = true;
     }
     let mut kept = Vec::with_capacity(card.properties.len());
     let mut batch = Vec::new();
@@ -175,17 +174,20 @@ pub fn normalize(card: &VCard) -> Result<VCard, VcardError> {
 }
 
 fn partner_of(card: &VCard, property: &Property) -> Option<usize> {
-    if property.is("SORT-STRING") {
-        return card.properties.iter().position(|p| p.is("N"));
+    let name = property.name.to_ascii_uppercase();
+    if registry::defined_in(&name, card.version) {
+        return None;
     }
-    if property.is("LABEL") {
-        let group = property.group.as_deref()?;
-        return card
-            .properties
-            .iter()
-            .position(|p| p.is("ADR") && p.in_group(group));
-    }
-    None
+    let partner = match name.as_str() {
+        "SORT-STRING" => return card.properties.iter().position(|p| p.is("N")),
+        "LABEL" => "ADR",
+        "RELATED" => apple::LABEL,
+        _ => return None,
+    };
+    let group = property.group.as_deref()?;
+    card.properties
+        .iter()
+        .position(|p| p.is(partner) && p.in_group(group))
 }
 
 /// Convert a list of properties from one version to another. The list is
@@ -332,11 +334,7 @@ fn to_v3(
             }
         }
     }
-    let labelled_groups: Vec<String> = properties
-        .iter()
-        .filter(|property| property.is(apple::LABEL))
-        .filter_map(|property| property.group.clone())
-        .collect();
+    let group_labels = group_labels(&properties);
     let mut output = Vec::with_capacity(properties.len());
     let mut sort_strings: Vec<String> = Vec::new();
 
@@ -370,7 +368,14 @@ fn to_v3(
             }
             "MEMBER" => apple::MEMBER.clone_into(&mut property.name),
             "RELATED" => {
-                v3_related(property, groups, &labelled_groups, &mut output, refused);
+                v3_related(
+                    property,
+                    groups,
+                    &group_labels,
+                    &lowest_pref,
+                    &mut output,
+                    refused,
+                );
                 continue;
             }
             "ANNIVERSARY" => {
@@ -419,7 +424,22 @@ fn to_v3(
             syntax::escape_text(&sort_string),
         ));
     }
+    refused.extend(output.iter().filter_map(quoted_param));
     output
+}
+
+/// Name a parameter that holds a double quote: vCard 3.0 has no escape for it,
+/// and the line would not parse.
+pub fn quoted_param(property: &Property) -> Option<String> {
+    let param = property
+        .params
+        .iter()
+        .find(|param| param.texts().any(|value| value.contains('"')))?;
+    Some(format!(
+        "parameter {} on {} (contains a double quote)",
+        param.name.to_ascii_uppercase(),
+        property.name.to_ascii_uppercase()
+    ))
 }
 
 /// Groups whose `X-ABLabel` marks an Apple anniversary date, and groups that
@@ -447,12 +467,29 @@ fn v4_pairings(properties: &[Property]) -> (Vec<String>, Vec<String>) {
     (anniversary_groups, adr_groups)
 }
 
-/// `RELATED;VALUE=text` becomes Apple's `X-ABRELATEDNAMES` with the relation
-/// as its group label; a URI relation has no 3.0 form and is refused.
+/// The decoded `X-ABLabel` of every group that has one.
+fn group_labels(properties: &[Property]) -> Vec<(String, String)> {
+    properties
+        .iter()
+        .filter(|property| property.is(apple::LABEL))
+        .filter_map(|property| {
+            let label = syntax::unescape_text(&property.value);
+            Some((
+                property.group.clone()?,
+                apple::decode_label(&label).to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// A text `RELATED` becomes Apple's `X-ABRELATEDNAMES` with the relation as its
+/// group label. That label is the only place for the relation, so several types,
+/// or a type that an existing label does not say, are refused.
 fn v3_related(
-    property: Property,
+    mut property: Property,
     groups: &mut GroupAllocator,
-    labelled_groups: &[String],
+    group_labels: &[(String, String)],
+    lowest_pref: &[(String, u32)],
     output: &mut Vec<Property>,
     refused: &mut Vec<String>,
 ) {
@@ -464,25 +501,59 @@ fn v3_related(
         refused.push("RELATED (URI value; vCard 3.0 relations are names)".to_owned());
         return;
     }
-    let group = property.group.clone().unwrap_or_else(|| groups.allocate());
-    let has_label = labelled_groups
-        .iter()
-        .any(|labelled| labelled.eq_ignore_ascii_case(&group));
     let types = typed::types_of(&property);
+    property.remove_param("TYPE");
+    property.remove_param("VALUE");
+    let outcome = v3_params(
+        &mut property,
+        "RELATED",
+        lowest_pref,
+        &mut Vec::new(),
+        refused,
+    );
+    if outcome.pending_mediatype.is_some() {
+        refused.push("parameter MEDIATYPE on RELATED".to_owned());
+    }
+    if outcome.make_pref {
+        add_type(&mut property, "PREF");
+    }
+    if types.len() > 1 {
+        refused.push("RELATED (several TYPE values; vCard 3.0 holds one)".to_owned());
+        return;
+    }
+    let relation = types.first();
+    let group = property.group.clone().unwrap_or_else(|| groups.allocate());
+    apple::RELATED_NAMES.clone_into(&mut property.name);
+    property.group = Some(group.clone());
+    output.push(property);
+    if let Some((_, label)) = group_labels
+        .iter()
+        .find(|(labelled, _)| labelled.eq_ignore_ascii_case(&group))
+    {
+        let says_relation = relation.is_none_or(|relation| {
+            label.eq_ignore_ascii_case(relation)
+                || typed::apple_label_to_related_type(label) == Some(relation.as_str())
+                || typed::related_type_to_apple_label(relation)
+                    .is_some_and(|known| known.eq_ignore_ascii_case(label))
+        });
+        if !says_relation {
+            refused.push(
+                "RELATED (its label differs from its TYPE; vCard 3.0 holds only the label)"
+                    .to_owned(),
+            );
+        }
+        return;
+    }
     // Contacts lists an unlabelled related name under a blank heading, so
     // a relation with neither a type nor a label gets Apple's "Other".
-    let label = types
-        .first()
-        .and_then(|relation| typed::related_type_to_apple_label(relation))
-        .map(apple::encode_builtin_label)
-        .or_else(|| types.first().map(|relation| capitalize(relation)))
-        .or_else(|| Some(apple::encode_builtin_label("Other")));
-    output
-        .push(Property::new(apple::RELATED_NAMES, property.value).with_group(Some(group.clone())));
-    if !has_label && let Some(label) = label {
-        output
-            .push(Property::new(apple::LABEL, syntax::escape_text(&label)).with_group(Some(group)));
-    }
+    let label = relation.map_or_else(
+        || apple::encode_builtin_label("Other"),
+        |relation| {
+            typed::related_type_to_apple_label(relation)
+                .map_or_else(|| capitalize(relation), apple::encode_builtin_label)
+        },
+    );
+    output.push(Property::new(apple::LABEL, syntax::escape_text(&label)).with_group(Some(group)));
 }
 
 /// `ANNIVERSARY` becomes an Apple `X-ABDATE` labelled Anniversary.
@@ -1374,5 +1445,54 @@ mod tests {
             Some("+08:00")
         );
         assert_eq!(utc_offset_extended_to_basic("Asia/Shanghai"), None);
+    }
+
+    #[test]
+    fn a_relation_that_would_lose_something_is_refused_downgrading() {
+        let related = |lines: &str| {
+            let card = VCard::parse(&format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:u\r\nFN:A\r\n{lines}\r\nEND:VCARD\r\n"
+            ))
+            .unwrap();
+            normalize(&card)
+        };
+        for (lines, reason) in [
+            (
+                "RELATED;TYPE=friend,colleague;VALUE=text:Bob",
+                "several TYPE values",
+            ),
+            (
+                "item1.RELATED;TYPE=friend;VALUE=text:Bob\r\nitem1.X-ABLabel:Coach",
+                "label",
+            ),
+            ("RELATED;ALTID=1;VALUE=text:Bob", "ALTID on RELATED"),
+            (
+                "RELATED;MEDIATYPE=text/plain;VALUE=text:Bob",
+                "MEDIATYPE on RELATED",
+            ),
+        ] {
+            let error = related(lines).unwrap_err().to_string();
+            assert!(error.contains(reason), "{lines}: {error}");
+        }
+
+        let kept = related(
+            "item1.RELATED;TYPE=friend;LANGUAGE=de;PREF=1;VALUE=text:Eva\r\nitem1.X-ABLabel:Friend",
+        )
+        .unwrap();
+        assert_eq!(
+            line(&kept, "X-ABRELATEDNAMES"),
+            "item1.X-ABRELATEDNAMES;LANGUAGE=de;TYPE=PREF:Eva"
+        );
+        assert_eq!(kept.find_all(apple::LABEL).count(), 1);
+    }
+
+    #[test]
+    fn a_double_quote_in_a_parameter_is_refused_downgrading() {
+        let card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nX-A;X-P=5^' disk:hello\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let error = convert(&card, Version::V3).unwrap_err().to_string();
+        assert!(error.contains("X-P on X-A"), "{error}");
     }
 }
