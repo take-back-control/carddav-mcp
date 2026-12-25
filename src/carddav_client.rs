@@ -98,6 +98,9 @@ const RESOURCETYPE_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 const MULTIGET_CHUNK: usize = 10;
 /// `REPORT`s of one call that run at the same time.
 const MULTIGET_CONCURRENCY: usize = 4;
+/// A search answer up to this size carries the cards. For a larger one the
+/// search is repeated without cards, and only the wanted ones are fetched.
+const SEARCH_WITH_CARDS_BYTES: u64 = 1024 * 1024;
 
 /// RFC 6352 §8.7 `addressbook-multiget`: the named members, each rendered as
 /// `address_data` says.
@@ -782,8 +785,8 @@ impl CardDavClient {
     /// order, rendered in `version` when one is given. The flag is false when
     /// there are more matches.
     ///
-    /// The search itself returns no card bodies: with photos, those of a broad
-    /// search exceed the response cap.
+    /// The search returns the cards themselves while they are small. With
+    /// photos, those of a broad search exceed the response cap.
     pub async fn search_contacts(
         &self,
         token: &str,
@@ -803,10 +806,11 @@ impl CardDavClient {
             ));
         }
         let escaped = escape_xml(query);
-        let body = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let body = |address_data: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
-  <d:prop><d:getetag/></d:prop>
+  <d:prop><d:getetag/>{address_data}</d:prop>
   <card:filter test="anyof">
     <card:prop-filter name="FN"><card:text-match collation="i;unicode-casemap" match-type="contains">{escaped}</card:text-match></card:prop-filter>
     <card:prop-filter name="N"><card:text-match collation="i;unicode-casemap" match-type="contains">{escaped}</card:text-match></card:prop-filter>
@@ -815,20 +819,43 @@ impl CardDavClient {
     <card:prop-filter name="ORG"><card:text-match collation="i;unicode-casemap" match-type="contains">{escaped}</card:text-match></card:prop-filter>
   </card:filter>
 </card:addressbook-query>"#
-        );
+            )
+        };
+        let with_cards = body(&address_data_element(version));
+        let cap = SEARCH_WITH_CARDS_BYTES.min(self.max_response_bytes);
+        let found = match self
+            .report_within(token, addressbook_href, &with_cards, cap)
+            .await
+        {
+            Err(CardDavError::TooLarge) => self.report(token, addressbook_href, &body("")).await?,
+            answered => answered?,
+        };
         let mut complete = true;
-        let mut hrefs = Vec::new();
-        for item in self.report(token, addressbook_href, &body).await? {
+        let mut matches = Vec::new();
+        for item in found {
             if item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16()) {
                 complete = false;
             } else if let Some(href) = item.href {
-                hrefs.push(href);
+                matches.push((href, item.etag, item.address_data));
             }
         }
-        hrefs.sort();
-        hrefs.dedup();
-        complete &= hrefs.len() <= limit;
-        hrefs.truncate(limit);
+        matches.sort_by(|a, b| a.0.cmp(&b.0));
+        matches.dedup_by(|a, b| a.0 == b.0);
+        complete &= matches.len() <= limit;
+        matches.truncate(limit);
+        if matches.iter().all(|(_, _, vcard)| vcard.is_some()) {
+            let mut contacts = Vec::with_capacity(matches.len());
+            for (href, etag, vcard) in matches {
+                self.resolve_href(&href)?;
+                contacts.push(DavContact {
+                    href,
+                    etag: etag.filter(|etag| !etag.is_empty()),
+                    vcard: vcard.unwrap_or_default(),
+                });
+            }
+            return Ok((contacts, complete));
+        }
+        let hrefs: Vec<String> = matches.into_iter().map(|(href, _, _)| href).collect();
         let contacts = self
             .multiget_contacts(token, addressbook_href, &hrefs, version)
             .await?;
@@ -862,11 +889,23 @@ impl CardDavClient {
         addressbook_href: &str,
         body: &str,
     ) -> Result<Vec<ParsedDavResponse>, CardDavError> {
+        self.report_within(token, addressbook_href, body, self.max_response_bytes)
+            .await
+    }
+
+    async fn report_within(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        body: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<ParsedDavResponse>, CardDavError> {
         let url = self.resolve_href(addressbook_href)?;
         let method = Method::from_bytes(b"REPORT")
             .map_err(|e| CardDavError::InvalidData(format!("REPORT method: {e}")))?;
         let response = self
-            .send(
+            .send_within(
+                max_bytes,
                 token,
                 self.http
                     .request(method, url)
@@ -1054,6 +1093,16 @@ impl CardDavClient {
         token: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<DavHttpResponse, CardDavError> {
+        self.send_within(self.max_response_bytes, token, request)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        max_bytes: u64,
+        token: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<DavHttpResponse, CardDavError> {
         let response = request.bearer_auth(token).send().await?;
         let status = response.status();
         let etag = response
@@ -1093,7 +1142,7 @@ impl CardDavClient {
             return Err(CardDavError::Forbidden);
         }
 
-        let body = read_limited(response, self.max_response_bytes).await?;
+        let body = read_limited(response, max_bytes).await?;
         Ok(DavHttpResponse {
             status,
             body,
@@ -1762,6 +1811,15 @@ mod tests {
         );
         let (all, complete) = search(1024 * 1024, 3).await;
         assert_eq!((all.len(), complete), (3, true));
+        // Small answers need one request, an answer over the cap needs three.
+        let reports = async || {
+            let requests = fake.server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == "REPORT")
+                .count()
+        };
+        assert_eq!(reports().await, 4);
     }
 
     #[tokio::test]

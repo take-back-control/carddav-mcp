@@ -19,7 +19,7 @@
 //!
 //! Reads (`whoami`, `list_address_books`, `list_contacts`,
 //! `search_contacts`) are cheap and idempotent — high default quota.
-//! `search_contacts` can fan out two REPORTs per address book, so the
+//! `search_contacts` can fan out several REPORTs per address book, so the
 //! read quota is not unbounded either. Writes (`create_contact`,
 //! `update_contact`, `delete_contact`) mutate the user's address book;
 //! tighter default.
