@@ -8,10 +8,11 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Changed
 
 - An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
+- A field that vCard 3.0 lacks (`gender`, `languages`, some values of `kind`) is refused on a card stored as 3.0 unless the call says `version: "4.0"`. Before, the card could turn into 4.0 without a word.
 
 ### Fixed
 
-- `update_contact` keeps "preferred" marks, anniversaries and birthdays without a year as they are stored. Before, an edit of another field could rewrite them in the other vCard version's form, which vCard 3.0 readers do not understand.
+- `update_contact` keeps "preferred" marks, anniversaries and birthdays without a year as they are stored. Before, an edit of another field could rewrite them in the other vCard version's form, which vCard 3.0 readers do not understand. Only a card that mixes both versions is still converted.
 - `upcoming_birthdays` shows a birthday without a year as `--01-05`, not with Apple's placeholder year 1604.
 - `update_contact` refuses `full_name: null`. Before, it reported success and changed nothing.
 - A write refused because the contact changed or already exists says what to do next.
