@@ -16,6 +16,7 @@ mod contact_search;
 mod contact_sync;
 mod contact_write;
 mod error_page;
+mod fold;
 mod last_used;
 mod logto_oidc;
 mod mcp;

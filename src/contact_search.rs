@@ -4,6 +4,7 @@
 //! only at the start of a word: `anna` misses Johanna, and `2345` misses
 //! `0171 2345678`.
 
+use crate::fold::fold;
 use crate::vcard::typed::ContactView;
 
 /// What the comparison reads of a card.
@@ -72,42 +73,6 @@ fn same_number(stored: &str, wanted: &str) -> bool {
     let stored = stored.trim_start_matches('0');
     let wanted = wanted.trim_start_matches('0');
     stored.contains(wanted) || (stored.len() >= MIN_PHONE_DIGITS && wanted.ends_with(stored))
-}
-
-/// Lower case and without the accents of Latin letters, so `jurgen gross`
-/// finds Jürgen Groß.
-fn fold(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        let plain = match c {
-            // Combining marks, which follow the letter in decomposed text.
-            '\u{300}'..='\u{36f}' => "",
-            'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
-            'ç' | 'ć' | 'č' => "c",
-            'ď' | 'đ' => "d",
-            'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e",
-            'ğ' => "g",
-            'ì'..='ï' | 'ī' | 'ı' => "i",
-            'ł' => "l",
-            'ñ' | 'ń' | 'ň' => "n",
-            'ò'..='ö' | 'ø' | 'ō' | 'ő' => "o",
-            'ř' => "r",
-            'ś' | 'š' | 'ş' | 'ș' => "s",
-            'ß' => "ss",
-            'ť' | 'ţ' | 'ț' => "t",
-            'ù'..='ü' | 'ū' | 'ů' | 'ű' => "u",
-            'ý' | 'ÿ' => "y",
-            'ź' | 'ż' | 'ž' => "z",
-            'æ' => "ae",
-            'œ' => "oe",
-            _ => {
-                folded.push(c);
-                continue;
-            }
-        };
-        folded.push_str(plain);
-    }
-    folded
 }
 
 #[cfg(test)]
