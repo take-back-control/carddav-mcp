@@ -29,7 +29,7 @@ use crate::contact_page;
 use crate::contact_sync;
 use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
-use crate::missing::{missing_arguments, short_errors};
+use crate::missing::{short_errors, wrong_arguments};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::vcard::typed::{self, ContactPatch, ContactView};
@@ -1162,7 +1162,7 @@ impl ServerHandler for CardDavMcpService {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         refuse_session_less(&context)?;
-        if let Some(answer) = missing_arguments(
+        if let Some(answer) = wrong_arguments(
             self.tool_router.get(&request.name),
             request.arguments.as_ref(),
         ) {
