@@ -19,6 +19,7 @@ mod last_used;
 mod logto_oidc;
 mod mcp;
 mod metrics;
+mod missing;
 mod oauth_metadata;
 mod oauth_proxy;
 mod oauth_redirect;

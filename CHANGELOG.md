@@ -15,6 +15,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Changed
 
+- A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
+- "Not found" says where to get the right address.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.
 - `list_contacts` and `search_contacts` no longer give every value a second time under `properties`. `get_contact` and `sync_contacts` still return the whole card.

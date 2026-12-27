@@ -142,7 +142,9 @@ pub enum CardDavError {
         "Stalwart refused access to this CardDAV resource (403): the address book is not shared with you, or your share does not permit this operation (see `rights` in list_address_books)"
     )]
     Forbidden,
-    #[error("CardDAV resource was not found")]
+    #[error(
+        "contact or address book not found; take the href from search_contacts or list_address_books"
+    )]
     NotFound,
     #[error("CardDAV write conflicted with the current ETag")]
     Conflict,
