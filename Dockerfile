@@ -18,6 +18,7 @@ RUN mkdir src && \
     rm -rf src target/release/deps/carddav_mcp* target/release/carddav-mcp*
 
 COPY src ./src
+COPY ui ./ui
 RUN cargo build --release --locked && \
     ! ldd target/release/carddav-mcp | grep -E 'libssl|libcrypto'
 

@@ -23,9 +23,12 @@ mod oauth_redirect;
 mod origin_allowlist;
 mod rate_limit;
 mod session;
+mod start_page;
 mod telemetry;
 mod token_introspect;
+mod tool_access;
 mod vcard;
+mod views;
 
 #[cfg(test)]
 mod fake_stalwart;
@@ -42,6 +45,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest};
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::TcpListener;
@@ -74,6 +78,11 @@ const DEFAULT_LOG_FILTER: &str = "info,rmcp=warn,rmcp::service=error";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        None => {}
+        Some("--check-config") => return check_config(),
+        Some(other) => anyhow::bail!("unknown option {other}; the only one is --check-config"),
+    }
     init_tracing();
     metrics::init();
     let config = Config::from_env()?;
@@ -87,6 +96,30 @@ async fn main() -> Result<()> {
     let metrics_listener = TcpListener::bind(metrics_bind_addr).await?;
     info!(%metrics_bind_addr, "carddav-mcp metrics listening (internal)");
     serve(listener, app, metrics_listener).await
+}
+
+/// Reads all settings, prints what they lead to and exits. Contacts nobody.
+#[allow(clippy::print_stdout)]
+fn check_config() -> Result<()> {
+    let config = Config::from_env()?;
+    let tools = CardDavMcpService::router(&config.tool_access)?.list_all();
+    println!("Settings are valid.");
+    println!(
+        "Address:    {}",
+        oauth_metadata::mcp_resource(&config.resource_url)
+    );
+    println!("Sign-in:    {}", config.authorization_server);
+    println!("Contacts:   {}", config.stalwart_dav_base_url);
+    println!("Tools ({}):", tools.len());
+    for tool in tools {
+        let reads = tool.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true);
+        println!(
+            "  {} ({})",
+            tool.name,
+            if reads { "reads" } else { "changes data" }
+        );
+    }
+    Ok(())
 }
 
 /// Serves until SIGTERM or SIGINT, then lets running requests finish for up
@@ -129,7 +162,10 @@ fn build_app(config: Config) -> Result<Router> {
         )
         .ok_or_else(|| anyhow::anyhow!("rate-limit quotas must be > 0"))?,
     );
-    Ok(build_router(config, auth_state, carddav, logto, limiter))
+    let tools = Arc::new(CardDavMcpService::router(&config.tool_access)?);
+    Ok(build_router(
+        config, auth_state, carddav, logto, limiter, tools,
+    ))
 }
 
 fn build_router(
@@ -138,6 +174,7 @@ fn build_router(
     carddav: CardDavClient,
     logto: LogtoValidationClient,
     limiter: Arc<Limiter>,
+    tools: Arc<ToolRouter<CardDavMcpService>>,
 ) -> Router {
     let resource_host = parse_host(&config.resource_url);
     let mut allowed_hosts = vec![
@@ -154,6 +191,7 @@ fn build_router(
                 carddav.clone(),
                 logto.clone(),
                 Arc::clone(&limiter),
+                Arc::clone(&tools),
             ))
         },
         Arc::new(session::CappedSessionManager::new()),
@@ -189,6 +227,12 @@ fn build_router(
         .with_state(auth_state);
 
     Router::new()
+        .route(
+            "/",
+            get(start_page::show).with_state(start_page::StartPage::new(
+                &oauth_metadata::mcp_resource(&config.resource_url),
+            )),
+        )
         .route("/health", get(health))
         .route(
             "/.well-known/oauth-protected-resource",
@@ -427,7 +471,8 @@ mod tests {
             last_used: crate::last_used::LastUsedTracker::new(),
         };
         let limiter = Arc::new(crate::rate_limit::Limiter::new(100_000, 100_000).unwrap());
-        build_router(config, auth_state, carddav, logto, limiter)
+        let tools = Arc::new(CardDavMcpService::router(&config.tool_access).unwrap());
+        build_router(config, auth_state, carddav, logto, limiter, tools)
     }
 
     pub async fn mcp_request(

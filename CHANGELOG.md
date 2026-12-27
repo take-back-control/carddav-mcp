@@ -3,6 +3,19 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
+## [Unreleased]
+
+### Added
+
+- Contacts and birthdays appear as cards in clients that support MCP Apps. Other clients get the same text as before.
+- `CARDDAV_MCP_READ_ONLY`, `CARDDAV_MCP_TOOLS` and `CARDDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
+- `--check-config` checks the settings and prints which tools are on, without starting the server.
+- The server's address shows a page with instructions for connecting when opened in a browser.
+
+### Changed
+
+- A new session no longer builds the tool list again.
+
 ## [0.6.0] - 2026-12-25
 
 ### Before you upgrade

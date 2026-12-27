@@ -1,0 +1,8 @@
+.c{border-top:1px solid var(--line)}
+.c>button{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:0 12px;align-items:center;width:100%;padding:9px 6px;border-radius:8px}.c>button:hover{background:var(--bg2)}
+.a{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-weight:600;background:var(--tint);color:var(--accent);font-size:15px}
+.c strong{display:block;font-weight:550}.c small{display:block;font-size:13px;color:var(--fg2)}.c .n{min-width:0;overflow-wrap:anywhere}
+.c .r{color:var(--fg2);text-align:right;font-variant-numeric:tabular-nums}.soon .r{color:var(--accent);font-weight:600}
+.c dl{display:grid;grid-template-columns:110px minmax(0,1fr);gap:6px 12px;margin:8px 6px 16px 58px}.c dt{color:var(--fg2)}.c dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+input{font:inherit;color:inherit;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-height:34px;width:200px;max-width:100%}
+@media (max-width:480px){.c dl{margin-left:6px;grid-template-columns:86px minmax(0,1fr)}input{width:100%}}

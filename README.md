@@ -29,6 +29,10 @@ There is no tool that grants or revokes a share, on purpose: the server acts as
 whoever presented the bearer, so an agent holding the owner's session cannot
 widen access to the owner's contacts.
 
+Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+show contacts and upcoming birthdays as cards. The view is a
+static page without network access; other clients get the same result as text.
+
 More detail:
 
 - [Contact model](docs/contacts.md): vCard 3.0/4.0, patching, paging, sync
@@ -94,6 +98,9 @@ not implemented.
 | `CARDDAV_MCP_OAUTH_REDIRECT_URIS` | for OAuth clients | empty | Comma-separated client callback allowlist |
 | `CARDDAV_MCP_ALLOWED_ORIGINS` | no | public origin + `http://localhost`, `http://127.0.0.1`, `http://[::1]` | Comma-separated browser `Origin` allowlist for `/mcp` (scheme required, `null` allowed, no port = any port) |
 | `CARDDAV_MCP_STALWART_AUDIENCE` | no | the resource URL | Absolute resource indicator Stalwart accepts |
+| `CARDDAV_MCP_READ_ONLY` | no | `false` | `true` offers only the tools that change nothing |
+| `CARDDAV_MCP_TOOLS` | no | all | Comma-separated tools to offer; `*` stands for any text, as in `list_*` |
+| `CARDDAV_MCP_DISABLED_TOOLS` | no | none | Comma-separated tools to switch off, also with `*`. Wins over the two settings above. A name that matches no tool stops startup |
 | `CARDDAV_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Public HTTP listener |
 | `CARDDAV_MCP_METRICS_BIND_ADDR` | no | `127.0.0.1:9090`, or `<POD_IP>:9090` | Prometheus listener; keep it internal |
 | `POD_IP` | no | — | Kubernetes pod IP (IPv4 or IPv6); used for the metrics listener when the variable above is unset |
@@ -105,6 +112,14 @@ not implemented.
 | `CARDDAV_MCP_LOG_FORMAT` | no | compact | `json` for structured logs |
 | `RUST_LOG` | no | `info,rmcp=warn,rmcp::service=error` | Tracing filter |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | unset (off) | Enables OTLP trace export |
+
+A tool that is switched off is missing from the list and refused when called.
+
+To check your settings without starting the server:
+
+```sh
+docker run --rm --env-file .env ghcr.io/take-back-control/carddav-mcp:latest --check-config
+```
 
 Public resource, IdP and DAV URLs must use HTTPS; plain HTTP is accepted only
 for loopback development URLs.

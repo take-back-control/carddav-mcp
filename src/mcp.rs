@@ -30,8 +30,10 @@ use crate::contact_sync;
 use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
+use crate::tool_access::ToolAccess;
 use crate::vcard::typed::{self, ContactPatch, ContactView};
 use crate::vcard::{VCard, Version};
+use crate::views;
 
 const MAX_CONTACT_LIMIT: usize = contact_page::MAX_PAGE;
 /// Widest birthday window. A year covers every card exactly once, so anything
@@ -43,7 +45,7 @@ pub struct CardDavMcpService {
     carddav: CardDavClient,
     logto: LogtoValidationClient,
     rate_limiter: Arc<Limiter>,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl std::fmt::Debug for CardDavMcpService {
@@ -53,17 +55,39 @@ impl std::fmt::Debug for CardDavMcpService {
 }
 
 impl CardDavMcpService {
-    pub fn new(
+    pub const fn new(
         carddav: CardDavClient,
         logto: LogtoValidationClient,
         rate_limiter: Arc<Limiter>,
+        tool_router: Arc<ToolRouter<Self>>,
     ) -> Self {
         Self {
             carddav,
             logto,
             rate_limiter,
-            tool_router: Self::tool_router(),
+            tool_router,
         }
+    }
+
+    fn every_tool() -> ToolRouter<Self> {
+        Self::tool_router()
+    }
+
+    /// The tools the operator left on, each with its view.
+    pub fn router(access: &ToolAccess) -> anyhow::Result<ToolRouter<Self>> {
+        let mut router = Self::every_tool();
+        for name in access.switched_off(&router.list_all())? {
+            router.remove_route(&name);
+        }
+        for route in router.map.values_mut() {
+            views::attach(&mut route.attr);
+        }
+        Ok(router)
+    }
+
+    #[cfg(test)]
+    pub fn all_tools() -> Vec<rmcp::model::Tool> {
+        Self::every_tool().list_all()
     }
 
     fn rate_limit_check(
@@ -1159,8 +1183,33 @@ impl ServerHandler for CardDavMcpService {
         Err(ErrorData::method_not_found::<DiscoverRequestMethod>())
     }
 
+    async fn list_resources(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ListResourcesResult::with_all_items(
+            views::list(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ReadResourceResult::new(vec![views::read(&request.uri)?]).into())
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        capabilities.extensions = Some(views::extensions());
+        ServerConfig::new(capabilities)
             .with_server_info(rmcp::model::Implementation::new(
                 env!("CARGO_PKG_NAME"),
                 env!("CARGO_PKG_VERSION"),
