@@ -681,12 +681,18 @@ fn set_text(card: &mut VCard, name: &str, value: &Patch<String>, touched: &mut V
         Patch::Keep => {}
         Patch::Clear => replace(card, &[name], Vec::new(), touched),
         Patch::Set(text) if text.trim().is_empty() => replace(card, &[name], Vec::new(), touched),
-        Patch::Set(text) => replace(
-            card,
-            &[name],
-            vec![Property::new(name, syntax::escape_text(text.trim()))],
-            touched,
-        ),
+        // A second title or note is not shown, so it must not be lost either.
+        Patch::Set(text) => {
+            let text = syntax::escape_text(text.trim());
+            match card
+                .properties
+                .iter_mut()
+                .find(|property| property.is(name))
+            {
+                Some(first) => first.set_components(&[text]),
+                None => insert_before_end(card, vec![Property::new(name, text)]),
+            }
+        }
     }
 }
 

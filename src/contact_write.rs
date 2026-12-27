@@ -163,7 +163,7 @@ pub async fn update(
         .map_err(map_carddav_err)?;
     match readback(client, token, contact_href, plan.version, &plan.uid).await {
         Ok(served) => {
-            finish(
+            let mut written = finish(
                 client,
                 token,
                 written.href,
@@ -172,7 +172,11 @@ pub async fn update(
                 plan.uid,
                 plan.version,
             )
-            .await
+            .await?;
+            written
+                .warnings
+                .extend(name_differs(patch, &written.contact));
+            Ok(written)
         }
         Err(problem) => {
             let version = plan.version;
@@ -257,8 +261,8 @@ pub fn plan_update(
 
 /// Read a card in the version its data is in: the rendering with nothing
 /// foreign in it, which `normalize` leaves alone, so that an edit changes only
-/// what it names. The server's default rendering is asked for first, and the
-/// other one only when that is not clean. A card foreign in both renderings is
+/// what it names. The server's default rendering is asked for first. When both
+/// are clean, the 3.0 one is used, as Apple's apps read only that. A card foreign in both renderings is
 /// worked in the default one, where `normalize` converts or refuses by name.
 async fn read_in_its_own_version(
     client: &CardDavClient,
@@ -272,7 +276,7 @@ async fn read_in_its_own_version(
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
         return Ok(default_rendering);
     };
-    if convert::foreign(&card).is_empty() {
+    if card.version == Version::V3 && convert::foreign(&card).is_empty() {
         return Ok(default_rendering);
     }
     let other = match card.version {
@@ -356,6 +360,30 @@ async fn finish(
         #[cfg(test)]
         vcard: served.vcard,
         warnings,
+    })
+}
+
+/// Says that only one of the displayed name and its parts was changed.
+fn name_differs(patch: &ContactPatch, contact: &typed::ContactView) -> Option<String> {
+    let full = contact.full_name.as_deref().unwrap_or_default();
+    let parts = !patch.family_name.is_keep() || !patch.given_name.is_keep();
+    if parts == patch.full_name.is_some() {
+        return None;
+    }
+    let missing = [&contact.given_name, &contact.family_name]
+        .into_iter()
+        .flatten()
+        .any(|part| !full.contains(part.as_str()));
+    missing.then(|| {
+        if parts {
+            format!(
+                "the displayed name is still \"{full}\"; to change it as well, send `full_name`"
+            )
+        } else {
+            "`given_name` and `family_name` still hold the old name; to change them as well, send \
+             them too"
+                .to_owned()
+        }
     })
 }
 
@@ -1011,7 +1039,7 @@ mod tests {
     }
 
     /// `(default version, card)`: an edit of the note leaves every other line of
-    /// both renderings as it was, and costs one read when the first is clean.
+    /// both renderings as it was, and costs one read when the first is clean 3.0.
     #[tokio::test]
     async fn an_edit_changes_nothing_else_in_either_rendering() {
         const FOUR: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:four\r\nFN:Fixture Four\r\nN:Four;Fixture;;;\r\nGENDER:F\r\nLANG;PREF=1:en\r\nEMAIL;TYPE=work;PREF=1:a@example.test\r\nEMAIL;PREF=50:b@example.test\r\nBDAY:--0415\r\nANNIVERSARY:20100601\r\nX-FIXTURE;X-PARAM=1:keep me\r\nEND:VCARD\r\n";
@@ -1061,7 +1089,8 @@ mod tests {
                         .take_while(|(method, _)| method == "GET")
                         .count()
                 });
-                assert_eq!(reads, if default == version { 1 } else { 2 }, "{card}");
+                let first_is_final = default == Version::V3 && version == Version::V3;
+                assert_eq!(reads, if first_is_final { 1 } else { 2 }, "{card}");
             }
         }
     }
@@ -1128,6 +1157,47 @@ mod tests {
             "{three}"
         );
         assert_eq!(written.contact.birthday.as_deref(), Some("--04-15"));
+    }
+
+    #[tokio::test]
+    async fn a_second_title_stays_and_a_half_changed_name_is_reported() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let client = fake.client();
+        let href = format!("{BOOK}two.vcf");
+        fake.with(|state| state.seed(
+            &href,
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:two\r\nFN:Marco Rossi\r\nN:Rossi;Marco;;;\r\nTITLE:CFO\r\nTITLE:Chair\r\nNOTE:one\r\nNOTE:two\r\nEND:VCARD\r\n",
+        ));
+        for (change, warning) in [
+            (r#"{"title": "CEO; interim", "note": "first"}"#, None),
+            (
+                r#"{"family_name": "Bianchi"}"#,
+                Some("still \"Marco Rossi\""),
+            ),
+            (
+                r#"{"full_name": "Marco Verdi"}"#,
+                Some("`family_name` still"),
+            ),
+            (
+                r#"{"full_name": "Marco Neri", "family_name": "Neri"}"#,
+                None,
+            ),
+        ] {
+            let written = update(&client, TOKEN, &href, None, &patch(change), now())
+                .await
+                .unwrap();
+            assert_eq!(written.warnings.len(), usize::from(warning.is_some()));
+            assert!(warning.is_none_or(|text| written.warnings[0].contains(text)));
+        }
+        let card = fake.with(|state| state.render(&href, Some(Version::V3)).unwrap());
+        for line in [
+            "TITLE:CEO\\; interim",
+            "TITLE:Chair",
+            "NOTE:first",
+            "NOTE:two",
+        ] {
+            assert!(card.contains(&format!("\r\n{line}\r\n")), "{card}");
+        }
     }
 
     #[tokio::test]

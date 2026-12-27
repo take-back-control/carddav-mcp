@@ -8,6 +8,12 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Changed
 
 - A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.
+- `update_contact` says when only the displayed name or only its parts were changed, so that the two now differ.
+
+### Fixed
+
+- A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
+- A change to a card that fits both versions is written as vCard 3.0, so iPhones show a birthday without a year.
 
 ## [0.8.0] - 2026-12-28
 
