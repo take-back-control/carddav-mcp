@@ -40,17 +40,14 @@ call is a conflict and the call is refused before anything is fetched.
 ## Versions
 
 Create writes vCard 3.0 unless `version: "4.0"` is given. Update without a
-`version` writes the card in the version readers that do not ask see (the
-server default, 3.0 here), converting lossless 4.0 constructs (`PREF=1`,
-`ANNIVERSARY`) to their 3.0 forms; only when that version cannot hold the data
-(a lossy property or parameter: `GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE`
-on a `URL`) is the card kept in 4.0, which the result's `version` and
-`warnings` say. Note that vCard 3.0 has no year-less date: the server renders
-one as `--MM-DD`, and this service rewrites that to Apple's
-`1604-MM-DD` with `X-APPLE-OMIT-YEAR` on the next write, which `birthday`
-reads back identically but a non-Apple 3.0 client would display as the year
-1604. `version` asks for one explicitly, and the card
-is converted. Typed input is rendered as RFC 6350 properties and
+`version` writes the card in the version its data is in: the one whose
+rendering has no construct foreign to it, the server's default when both are
+clean. Only a card that mixes both versions is converted, to the default one.
+Note that vCard 3.0 has no year-less date: the server renders one as
+`--MM-DD`, and a write in 3.0 turns that into Apple's `1604-MM-DD` with
+`X-APPLE-OMIT-YEAR`, which `birthday` reads back identically but a non-Apple
+3.0 client would display as the year 1604. `version` asks for one explicitly,
+and the card is converted. Typed input is rendered as RFC 6350 properties and
 then converted with the same rules as a whole-card conversion, so a 3.0 card
 asked for a 4.0-only field (`gender`, `languages`) is refused by name rather
 than silently losing it.
@@ -66,12 +63,13 @@ are dropped.
 Stalwart stores a card's parsed properties, not its bytes, and renders the
 VERSION a reader asks for: `Accept: text/vcard; version=4.0` on a GET, or
 `<address-data version="4.0"/>` in a REPORT; readers that do not ask get the
-address book's default (3.0 here). Rendering adapts syntax (`data:` URI with its comma
+server's default (3.0 or 4.0). Rendering adapts syntax (`data:` URI with its comma
 escaped as `base64\,` versus `ENCODING=b`, RFC 6868 carets, `CHARSET`, date
 forms: basic in 4.0, extended in 3.0 with `--MM-DD` for a year-less date) and
 nothing else, so a
-card written as 4.0 and read without asking is a `VERSION:3.0` card carrying
-`GENDER`, `PREF=1` and `ANNIVERSARY`. The VERSION line of such a read says
+card written as 4.0 and read as 3.0 is a `VERSION:3.0` card carrying
+`GENDER`, `PREF=1` and `ANNIVERSARY`, and a card written as 3.0 and read as 4.0
+carries `TYPE=PREF`. The VERSION line of such a read says
 nothing about the data; `vcard::convert::foreign` lists what in a card its
 own VERSION does not define, and `normalize` converts those constructs to the
 version's own forms (or refuses the lossy ones by name) while leaving every
@@ -81,9 +79,9 @@ converter treats them.
 
 Every write therefore:
 
-1. reads the card in the version it will be written in: the default rendering
-   when `normalize` can bring it into its own version, otherwise the other
-   version's rendering if that one is clean;
+1. reads the card in the version its data is in: the default rendering when it
+   has nothing foreign, otherwise the other version's rendering if that one is
+   clean, otherwise the default one;
 2. converts when another version is requested, applies the patch, normalizes;
 3. PUTs, then reads the card back **in the version written** and reports that
    readback (`contact`, `version`, `etag`). If the server does not
@@ -93,8 +91,8 @@ Every write therefore:
    fails saying what the server did. A served property set that differs from
    the written one (a property dropped or added) is reported in `warnings`;
 4. after a 4.0 write, also reads the 3.0 rendering and, when it carries
-   foreign constructs, says so in `warnings`: this is what Apple Contacts and
-   every reader that does not ask for 4.0 receive. A server that keeps the
+   foreign constructs, says so in `warnings`: this is what every reader of 3.0
+   receives. A server that keeps the
    version answers the 3.0 request with 4.0 and produces no warning.
 
 `list_contacts`, `search_contacts` and `get_contact` take the same optional

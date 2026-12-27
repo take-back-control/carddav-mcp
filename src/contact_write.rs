@@ -2,10 +2,11 @@
 //!
 //! Stalwart stores a card's parsed properties, not its bytes, and renders the
 //! vCard version each reader asks for (`Accept: text/vcard; version=4.0`, or
-//! the `address-data` version attribute), falling back to the address book's
-//! default (3.0 here) for readers that do not ask. The VERSION line of a card
-//! read without asking therefore says nothing about the data: a card written
-//! as 4.0 reads back as `VERSION:3.0` carrying `GENDER` and `PREF=1`.
+//! the `address-data` version attribute), falling back to a default of its own
+//! (3.0 or 4.0) for readers that do not ask. The VERSION line of a card read
+//! without asking therefore says nothing about the data: a card written as 4.0
+//! can read back as `VERSION:3.0` carrying `GENDER` and `PREF=1`, and a card
+//! written as 3.0 as `VERSION:4.0` carrying `TYPE=PREF`.
 //!
 //! So a write here works in one *working version* per call: the one the
 //! caller requests, or else the version the stored data turns out to be in.
@@ -103,6 +104,12 @@ pub async fn create(
             CardDavError::Http(error) => ErrorData::internal_error(
                 format!(
                     "no answer from the server ({error}); the contact may have been created. To retry without a duplicate, repeat the call with `contact.uid` set to `{uid}`: a conflict then means it exists."
+                ),
+                None,
+            ),
+            CardDavError::Conflict => ErrorData::invalid_params(
+                format!(
+                    "conflict: a contact with UID `{uid}` already exists. Change it with update_contact, or omit `contact.uid` to create another one."
                 ),
                 None,
             ),
@@ -248,15 +255,11 @@ pub fn plan_update(
     })
 }
 
-/// Read a card in the version it will be written in when none is requested:
-/// the version readers that do not ask see (the server's default rendering),
-/// unless that version cannot hold the data. The default rendering is asked
-/// for first; when `normalize` can bring it into its own version (nothing
-/// foreign, or only lossless constructs such as `PREF=1`) it is used as is.
-/// Only when the data has constructs the default version refuses, a lossy
-/// property or parameter (`GENDER`, `LANG`, a URI `RELATED`, `MEDIATYPE` on
-/// a `URL`), is the other rendering fetched and used, if it is clean. A card foreign in both renderings is worked in the default one,
-/// where `normalize` refuses by name.
+/// Read a card in the version its data is in: the rendering with nothing
+/// foreign in it, which `normalize` leaves alone, so that an edit changes only
+/// what it names. The server's default rendering is asked for first, and the
+/// other one only when that is not clean. A card foreign in both renderings is
+/// worked in the default one, where `normalize` converts or refuses by name.
 async fn read_in_its_own_version(
     client: &CardDavClient,
     token: &str,
@@ -269,7 +272,7 @@ async fn read_in_its_own_version(
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
         return Ok(default_rendering);
     };
-    if convert::normalize(&card).is_ok() {
+    if convert::foreign(&card).is_empty() {
         return Ok(default_rendering);
     }
     let other = match card.version {
@@ -425,7 +428,7 @@ async fn compatibility_warning(client: &CardDavClient, token: &str, href: &str) 
         return None;
     }
     Some(format!(
-        "This server stores the contact's data without a version and renders whichever version a reader asks for. Readers of vCard 3.0, and readers that do not ask (Apple Contacts; the default here), receive this contact as VERSION:3.0 carrying constructs vCard 3.0 does not define: {}. Write it as version 3.0 if those readers must see it correctly.",
+        "This server stores the contact's data without a version and renders whichever version a reader asks for. Readers of vCard 3.0 receive this contact as VERSION:3.0 carrying constructs vCard 3.0 does not define: {}. Write it as version 3.0 if those readers must see it correctly.",
         foreign.join(", ")
     ))
 }
@@ -1007,12 +1010,99 @@ mod tests {
         assert_eq!(three.contact.related, before.related);
     }
 
+    /// `(default version, card)`: an edit of the note leaves every other line of
+    /// both renderings as it was, and costs one read when the first is clean.
     #[tokio::test]
-    async fn a_plain_three_card_with_a_yearless_birthday_stays_three() {
+    async fn an_edit_changes_nothing_else_in_either_rendering() {
+        const FOUR: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:four\r\nFN:Fixture Four\r\nN:Four;Fixture;;;\r\nGENDER:F\r\nLANG;PREF=1:en\r\nEMAIL;TYPE=work;PREF=1:a@example.test\r\nEMAIL;PREF=50:b@example.test\r\nBDAY:--0415\r\nANNIVERSARY:20100601\r\nX-FIXTURE;X-PARAM=1:keep me\r\nEND:VCARD\r\n";
+        const OWN: &str = r#"{"full_name": "Fixture Own", "birthday": "--04-15", "anniversary": "2010-06-01", "emails": [{"value": "a@example.test", "types": ["work"], "preferred": true, "label": "Office"}], "phones": [{"value": "+1 202 555 0101", "preferred": true}], "related": [{"value": "Sam", "types": ["spouse"]}]}"#;
+        for default in [Version::V3, Version::V4] {
+            for (card, version) in [
+                (fixtures::APPLE_V3, Version::V3),
+                (OWN, Version::V3),
+                (FOUR, Version::V4),
+            ] {
+                let fake = FakeStalwart::start(default, true).await;
+                let client = fake.client();
+                let href = if card == OWN {
+                    create(&client, TOKEN, BOOK, &patch(OWN), now())
+                        .await
+                        .unwrap()
+                        .href
+                } else {
+                    let href = format!("{BOOK}card.vcf");
+                    fake.with(|state| state.seed(&href, card));
+                    href
+                };
+                let renderings = || {
+                    [Version::V3, Version::V4].map(|asked| {
+                        let vcard = fake.with(|state| state.render(&href, Some(asked)).unwrap());
+                        lines_except(&vcard, &["NOTE"])
+                    })
+                };
+                let before = renderings();
+                fake.with(|state| state.requests.clear());
+                let written = update(
+                    &client,
+                    TOKEN,
+                    &href,
+                    None,
+                    &patch(r#"{"note": "met at expo"}"#),
+                    now(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(written.version, version, "default {default}: {card}");
+                assert_eq!(renderings(), before, "default {default}: {card}");
+                let reads = fake.with(|state| {
+                    state
+                        .requests
+                        .iter()
+                        .take_while(|(method, _)| method == "GET")
+                        .count()
+                });
+                assert_eq!(reads, if default == version { 1 } else { 2 }, "{card}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conflict_says_what_to_do_next() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let client = fake.client();
+        let fields = patch(r#"{"full_name": "Fixture Twice", "uid": "twice"}"#);
+        let created = create(&client, TOKEN, BOOK, &fields, now()).await.unwrap();
+        let error = create(&client, TOKEN, BOOK, &fields, now())
+            .await
+            .unwrap_err();
+        assert!(
+            error.message.contains("`twice` already exists")
+                && error.message.contains("update_contact"),
+            "{}",
+            error.message
+        );
+        let error = update(
+            &client,
+            TOKEN,
+            &created.href,
+            Some("\"stale\""),
+            &patch(r#"{"note": "x"}"#),
+            now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("get_contact") && error.message.contains("new etag"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_yearless_birthday_is_not_rewritten_by_another_edit() {
         // Stalwart renders a year-less date as `--04-15` in 3.0 and `--0415`
-        // in 4.0, so the 4.0 rendering of this card is clean and the 3.0 one
-        // is not. Nothing here asks for 4.0 and nothing in the data needs it,
-        // so the card stays 3.0.
+        // in 4.0, so only the 4.0 rendering of this card is clean. Working in
+        // 3.0 would turn the birthday into Apple's `1604-04-15`.
         let fake = FakeStalwart::start(Version::V3, true).await;
         let client = fake.client();
         let href = format!("{BOOK}plain.vcf");
@@ -1025,62 +1115,19 @@ mod tests {
             TOKEN,
             &href,
             None,
-            &patch(r#"{"note": "hello", "emails": [{"value": "new@example.test", "preferred": true}]}"#),
+            &patch(r#"{"note": "hello"}"#),
             now(),
         )
         .await
         .unwrap();
-        assert_eq!(written.version, Version::V3);
-        assert_eq!(written.warnings, Vec::<String>::new());
-        let stored = fake.with(|state| state.puts[0].1.clone());
-        assert!(stored.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
+        assert_eq!(written.version, Version::V4);
+        let three = fake.with(|state| state.render(&href, Some(Version::V3)).unwrap());
+        assert!(three.contains("\r\nBDAY:--04-15\r\n"), "{three}");
         assert!(
-            stored.contains("EMAIL;TYPE=PREF,INTERNET:new@example.test"),
-            "{stored}"
-        );
-        assert!(!stored.contains("PREF=1"));
-        // The server's `--04-15` has no 3.0 form; it takes Apple's, losslessly.
-        assert!(
-            stored.contains("BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15"),
-            "{stored}"
+            three.contains("\r\nEMAIL;TYPE=INTERNET:old@example.test\r\n"),
+            "{three}"
         );
         assert_eq!(written.contact.birthday.as_deref(), Some("--04-15"));
-    }
-
-    #[tokio::test]
-    async fn four_data_the_default_version_can_hold_is_written_in_the_default_version() {
-        // Without `version`, the card is written in the version readers that
-        // do not ask see. 4.0 data with only lossless constructs (PREF=1,
-        // ANNIVERSARY) therefore becomes 3.0 data, and the result says so.
-        let fake = FakeStalwart::start(Version::V3, true).await;
-        let client = fake.client();
-        let created = create(
-            &client,
-            TOKEN,
-            BOOK,
-            &patch(r#"{"full_name": "Fixture Four Lossless", "version": "4.0", "anniversary": "2010-06-01", "emails": [{"value": "a@example.test", "preferred": true}]}"#),
-            now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(created.version, Version::V4);
-        let written = update(
-            &client,
-            TOKEN,
-            &created.href,
-            None,
-            &patch(r#"{"note": "x"}"#),
-            now(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(written.version, Version::V3);
-        assert_eq!(written.warnings, Vec::<String>::new());
-        assert!(!written.vcard.contains("PREF=1"));
-        assert!(!written.vcard.contains("ANNIVERSARY"));
-        assert!(written.vcard.contains("X-ABDATE"));
-        assert_eq!(written.contact.anniversary.as_deref(), Some("2010-06-01"));
-        assert!(written.contact.email_entries[0].preferred);
     }
 
     #[tokio::test]

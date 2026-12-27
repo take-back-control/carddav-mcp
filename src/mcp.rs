@@ -263,9 +263,9 @@ pub struct ListContactsParams {
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
     /// vCard version to return the cards in. Omit for the server's default
-    /// rendering (3.0 here), which is what clients that do not ask receive.
-    /// The server renders stored data in the version asked for, so a card
-    /// written as 4.0 reads as 3.0 unless this says `"4.0"`.
+    /// rendering, which is what clients that do not ask receive. The server
+    /// renders stored data in the version asked for, whatever version the
+    /// card was written in.
     #[serde(default)]
     pub version: Option<Version>,
     /// `next_cursor` from the previous page. Omit for the first page. Pages
@@ -281,7 +281,7 @@ pub struct GetContactParams {
     /// this server's DAV origin.
     pub contact_href: String,
     /// vCard version to return the card in. Omit for the server's default
-    /// rendering (3.0 here); see `list_contacts`.
+    /// rendering; see `list_contacts`.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -303,7 +303,7 @@ pub struct SyncContactsParams {
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
     /// vCard version to return changed cards in. Omit for the server's
-    /// default rendering (3.0 here); see `list_contacts`.
+    /// default rendering; see `list_contacts`.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -345,7 +345,7 @@ pub struct SearchContactsParams {
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
     /// vCard version to return the cards in. Omit for the server's default
-    /// rendering (3.0 here); see `list_contacts`.
+    /// rendering; see `list_contacts`.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -400,7 +400,11 @@ fn birthdays_result(
                 full_name: found.full_name,
                 month_day: format!("{:02}-{:02}", found.birthday.month, found.birthday.day),
                 turning: birthday::turning(&found.birthday, today),
-                birthday: found.birthday.raw,
+                birthday: if found.birthday.year.is_some() {
+                    found.birthday.raw
+                } else {
+                    found.birthday.normalized()
+                },
                 days_until: found.days_until,
                 next_occurrence: next.format("%Y-%m-%d").to_string(),
             }
@@ -431,7 +435,7 @@ pub struct UpcomingBirthday {
     pub href: String,
     pub uid: Option<String>,
     pub full_name: Option<String>,
-    /// `BDAY` exactly as the card stores it.
+    /// `BDAY` as the card stores it, or `--MM-DD` when it records no year.
     pub birthday: String,
     /// `MM-DD`, which is the part that recurs.
     pub month_day: String,
@@ -551,8 +555,7 @@ pub struct ContactWriteResult {
     /// The card as served after the write, typed.
     pub contact: ContactView,
     /// Caveats measured after the write. A 4.0 write on a server that renders
-    /// per request reports here how readers that do not ask for 4.0 (Apple
-    /// Contacts) receive the card.
+    /// per request reports here how readers of 3.0 receive the card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -876,7 +879,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact in an address book as vCard 3.0 (default, what Apple and clients that do not ask for a version receive) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The new card is read back in the requested version and the result is that readback; if the server does not serve it in that version the card is deleted again and the call fails. A 4.0 result carries a warning describing how 3.0 readers receive the card. The write is protected with If-None-Match.",
+        description = "Create a contact in an address book as vCard 3.0 (default, what Apple and most clients expect) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The new card is read back in the requested version and the result is that readback; if the server does not serve it in that version the card is deleted again and the call fails. A 4.0 result carries a warning describing how 3.0 readers receive the card. The write is protected with If-None-Match.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -975,7 +978,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Fetch one contact by href, in the server's default vCard rendering (3.0 here) or in `version`. Returns the typed fields, every property (embedded media by size only) and the ETag, which `update_contact` and `delete_contact` accept. The href must be one this server's address books returned.",
+        description = "Fetch one contact by href, in the server's default vCard rendering or in `version`. Returns the typed fields, every property (embedded media by size only) and the ETag, which `update_contact` and `delete_contact` accept. The href must be one this server's address books returned.",
         annotations(
             title = "Get contact",
             read_only_hint = true,
@@ -1422,7 +1425,14 @@ mod tests {
         let scan = birthday_scan::Scan {
             found: vec![
                 found("Leap", "1996-02-29", 2),
-                found("Bea", "--02-28", 1),
+                birthday_scan::Found {
+                    birthday: birthday::parse_property(
+                        &crate::vcard::Property::new("BDAY", "1604-02-28")
+                            .with_param("X-APPLE-OMIT-YEAR", &["1604"]),
+                    )
+                    .unwrap(),
+                    ..found("Bea", "--02-28", 1)
+                },
                 found("Abe", "1990-02-28", 1),
             ],
             scanned: 400,
@@ -1452,6 +1462,8 @@ mod tests {
             ]
         );
         assert_eq!(result.birthdays[2].birthday, "1996-02-29");
+        // Apple's placeholder year never shows; `get_contact` says the same.
+        assert_eq!(result.birthdays[1].birthday, "--02-28");
         assert_eq!(result.reference_date, "2027-02-27");
         assert_eq!(result.days, 3);
         assert_eq!(result.contacts_scanned, 400);

@@ -58,7 +58,7 @@ const LIST_ADDRESSBOOKS_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// The `address-data` request element. With a version, RFC 6352 §10.4 asks
 /// the server to return each card in that vCard version; without one the
-/// server picks (Stalwart: its address-book default, 3.0 here).
+/// server picks its default.
 fn address_data_element(version: Option<Version>) -> String {
     version.map_or_else(
         || "<card:address-data/>".to_owned(),
@@ -170,7 +170,9 @@ pub enum CardDavError {
         "contact or address book not found; take the href from search_contacts or list_address_books"
     )]
     NotFound,
-    #[error("CardDAV write conflicted with the current ETag")]
+    #[error(
+        "CardDAV write conflict: the contact changed since this etag was read. Read it again with get_contact and retry with the new etag"
+    )]
     Conflict,
     #[error("CardDAV response exceeds the configured size cap")]
     TooLarge,

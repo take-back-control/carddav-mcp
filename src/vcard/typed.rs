@@ -762,6 +762,14 @@ impl<T: schemars::JsonSchema> schemars::JsonSchema for Patch<T> {
     }
 }
 
+/// `null` as the empty text, which `validate` refuses; as `None` it would read
+/// as "omitted" and be ignored.
+fn null_as_empty<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Option::deserialize(deserializer).map(|value| Some(value.unwrap_or_default()))
+}
+
 /// A partial update, and the body of a create: on create every field is a
 /// `Set` against an empty card.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
@@ -771,13 +779,12 @@ pub struct ContactPatch {
     #[serde(default)]
     pub uid: Option<String>,
     /// vCard version to write the card in. Omit for 3.0 on create, and on
-    /// update for the version the stored data is in (3.0 for Apple cards),
-    /// which is what readers that do not ask for a version receive here.
+    /// update for the version the stored data is in (3.0 for Apple cards).
     /// Conversion refuses, rather than drops, properties the target cannot hold.
     #[serde(default)]
     pub version: Option<Version>,
     /// Display name (`FN`). Required on create; cannot be cleared.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub full_name: Option<String>,
     /// `N` given-name component. Other components of `N` are kept.
     #[serde(default)]
@@ -1020,7 +1027,7 @@ fn validate_full_name(patch: &ContactPatch, create: bool) -> Result<(), VcardErr
         .is_some_and(|value| value.trim().is_empty())
     {
         return Err(VcardError::Invalid(
-            "`contact.full_name` cannot be cleared; a vCard requires FN".to_owned(),
+            "`contact.full_name` cannot be cleared; leave it out to keep the name, or send a new one".to_owned(),
         ));
     }
     Ok(())
@@ -1571,6 +1578,9 @@ mod tests {
         patch.remove_properties.clear();
         patch.full_name = Some("  ".to_owned());
         assert!(validate(&patch, false).is_err());
+        let null: ContactPatch = serde_json::from_str(r#"{"full_name": null}"#).unwrap();
+        let error = validate(&null, false).unwrap_err().to_string();
+        assert!(error.contains("leave it out"), "{error}");
         assert!(
             validate(&ContactPatch::default(), true).is_err(),
             "create needs FN"
