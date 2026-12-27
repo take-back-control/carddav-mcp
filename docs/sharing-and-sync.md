@@ -159,7 +159,8 @@ report returns a truncated list under a token for the whole book.
   applies to a `PROPFIND` listing, so `list_contacts` refuses a truncated
   listing too rather than answering it as complete; a book over the cap
   cannot be read completely by either tool until the server's limit is
-  raised.
+  raised. `search_contacts` leaves the cards beyond the cap to Stalwart's own
+  search, which finds only the start of a word, and reports `complete: false`.
 - Stalwart never answers `DAV:valid-sync-token`. A token its parser cannot
   read (another server's) is answered as an *initial* report; a token it can
   read, `urn:stalwart:davsync:<id>`, is a delta since that id whether or not

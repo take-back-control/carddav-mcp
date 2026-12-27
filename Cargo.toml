@@ -65,6 +65,8 @@ percent-encoding = "2.3"
 # `local_name()` matching keeps us robust against Stalwart's prefix choices.
 # No DTD/entity expansion is enabled, so there is no XXE surface.
 quick-xml = "0.41"
+# Letters without their accents, for searches.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

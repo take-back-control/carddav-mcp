@@ -5,10 +5,10 @@
 //! `0171 2345678`.
 
 use crate::fold::fold;
-use crate::vcard::typed::ContactView;
+use crate::vcard::syntax;
 
 /// What the comparison reads of a card.
-pub const SEARCH_PROPERTIES: &[&str] = &["VERSION", "FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG"];
+pub const SEARCH_PROPERTIES: &[&str] = &["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG"];
 
 /// Shorter digit strings are compared as text only: they are in too many
 /// numbers.
@@ -34,44 +34,50 @@ impl Query {
         }
     }
 
-    pub fn matches(&self, contact: &ContactView) -> bool {
+    /// Reads the card line by line, so a card that does not parse because of
+    /// one bad name is still found.
+    pub fn matches(&self, card: &str) -> bool {
         let mut text = String::new();
-        let name = contact
-            .name
-            .iter()
-            .flat_map(|name| [&name.given, &name.additional, &name.family]);
-        for value in contact
-            .full_name
-            .iter()
-            .chain(name)
-            .chain(&contact.organization)
-            .chain(&contact.organization_units)
-            .chain(&contact.nicknames)
-            .chain(&contact.emails)
-            .chain(&contact.phones)
-        {
-            text.push_str(&fold(value));
+        let mut same_phone = false;
+        for line in syntax::unfold(card) {
+            let Some((head, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = head.split(';').next().unwrap_or_default();
+            let name = name.rsplit('.').next().unwrap_or_default();
+            if !SEARCH_PROPERTIES
+                .iter()
+                .any(|searched| name.eq_ignore_ascii_case(searched))
+            {
+                continue;
+            }
+            let value = syntax::unescape_text(value);
+            same_phone |= name.eq_ignore_ascii_case("TEL")
+                && self
+                    .phone
+                    .as_ref()
+                    .is_some_and(|wanted| same_number(&digits(&value), wanted));
+            text.push_str(&fold(&value));
             text.push('\n');
         }
-        self.words.iter().all(|word| text.contains(word))
-            || self.phone.as_ref().is_some_and(|wanted| {
-                contact
-                    .phones
-                    .iter()
-                    .any(|phone| same_number(&digits(phone), wanted))
-            })
+        same_phone || (!self.words.is_empty() && self.words.iter().all(|word| text.contains(word)))
     }
 }
 
+/// The digits that identify a number: without the leading zeros and the `(0)`
+/// of `+49 (0)171 2345678`.
 fn digits(text: &str) -> String {
-    text.chars().filter(char::is_ascii_digit).collect()
+    let digits: String = text
+        .replace("(0)", "")
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    digits.trim_start_matches('0').to_owned()
 }
 
 /// `0171 2345678` and `+49 171 2345678` are the same number: without the
 /// leading zeros, one ends with the other.
 fn same_number(stored: &str, wanted: &str) -> bool {
-    let stored = stored.trim_start_matches('0');
-    let wanted = wanted.trim_start_matches('0');
     stored.contains(wanted) || (stored.len() >= MIN_PHONE_DIGITS && wanted.ends_with(stored))
 }
 
@@ -79,15 +85,15 @@ fn same_number(stored: &str, wanted: &str) -> bool {
 mod tests {
     use super::*;
 
+    const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\n\
+        FN:Jürgen Groß-Mann\r\n heimer\r\nFN;LANGUAGE=ja:山田 花子\r\n\
+        N:Groß-Mannheimer;Jürgen;;Professor;Esquire\r\n\
+        ORG:Hanseatic\r\nORG:Second\\, Corp;Sales\r\n\
+        EMAIL:jg@mail.kanjo.sg\r\nitem1.TEL;TYPE=CELL:+49 (171) 234-56 78\r\n\
+        END:VCARD\r\n";
+
     fn found(query: &str) -> bool {
-        let contact = ContactView {
-            full_name: Some("Jürgen Groß-Mannheimer".to_owned()),
-            organization: Some("Hanseatic".to_owned()),
-            emails: vec!["jg@mail.kanjo.sg".to_owned()],
-            phones: vec!["+49 (171) 234-56 78".to_owned()],
-            ..ContactView::default()
-        };
-        Query::new(query).matches(&contact)
+        Query::new(query).matches(CARD)
     }
 
     #[test]
@@ -118,5 +124,41 @@ mod tests {
         }
         assert!(!found("0171 2345679"));
         assert!(!found("34567 jürgen"));
+    }
+
+    #[test]
+    fn every_name_and_organisation_of_a_card_is_searched() {
+        for query in ["花子", "professor", "esquire", "second, corp", "sales"] {
+            assert!(found(query), "{query}");
+        }
+        // Neither the names of properties nor the frame of the card.
+        for query in ["vcard", "cell", "item1", "3.0"] {
+            assert!(!found(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_trunk_zero_in_brackets_does_not_matter() {
+        let with_zero = "TEL:+49 (0)171 2345678";
+        for query in ["+491712345678", "0171 2345678", "+49 (0)171 2345678"] {
+            assert!(Query::new(query).matches(with_zero), "{query}");
+        }
+        assert!(found("+49 (0)171 2345678"));
+    }
+
+    #[test]
+    fn a_query_without_letters_or_digits_to_compare_finds_nothing() {
+        for query in ["000000", "+00 0000", "\u{301}"] {
+            assert!(!found(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_card_with_an_invalid_name_is_still_found() {
+        let card = "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nmy_item.TEL;X_Y=1:+65 6123 4567\nEND:VCARD\n";
+        assert!(crate::vcard::VCard::parse(card).is_err());
+        for query in ["lovelace", "+6561234567"] {
+            assert!(Query::new(query).matches(card), "{query}");
+        }
     }
 }

@@ -158,7 +158,11 @@ pub struct Entry {
 
 /// Input form of [`Entry`]: a bare string or the full object.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
-#[serde(untagged, deny_unknown_fields)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "an email, phone, URL or IMPP entry is a text, or an object with `value` and optionally `types`, `preferred` and `label`"
+)]
 pub enum EntryInput {
     Plain(String),
     Full {

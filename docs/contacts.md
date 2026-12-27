@@ -4,9 +4,11 @@ Contacts are vCards, and an update keeps everything it does not change. Every re
 typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
 `birthday`, `anniversary`, `organization`, `related`, `photo`, ...), a
 `properties` list holding the whole card with parameters. In `list_contacts`
-and `search_contacts` that list holds only what no typed field shows. The bytes of an
-embedded photo, logo or sound are left out and only their size is given. A card
-that cannot be parsed comes back as text in `vcard`, with `parse_error`.
+and `search_contacts` that list holds only the properties no typed field shows;
+details such as a chat service or a custom label may be missing, and
+`get_contact` returns the whole card. The bytes of an embedded photo, logo or
+sound are left out and only their size is given. A card that cannot be parsed
+comes back as text in `vcard`, with `parse_error`.
 
 `create_contact` writes vCard 3.0 by default, which is what Apple and most
 CardDAV clients expect, or RFC 6350 vCard 4.0 with `version: "4.0"`.

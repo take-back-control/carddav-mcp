@@ -26,9 +26,9 @@ use tracing::{debug, warn};
 
 use std::fmt::Write as _;
 
-use crate::birthday_scan::{SCAN_VERSION, ensure_version};
+use crate::birthday_scan::SCAN_VERSION;
 use crate::contact_search::{Query, SEARCH_PROPERTIES};
-use crate::vcard::{VCard, Version, typed};
+use crate::vcard::Version;
 
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
@@ -135,7 +135,7 @@ fn search_body(address_data: &str, filter: &str) -> String {
 fn server_filter(query: &str) -> String {
     let query = escape_xml(query);
     let mut fields = String::new();
-    for name in ["FN", "N", "EMAIL", "TEL", "ORG"] {
+    for name in ["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG"] {
         let _ = write!(
             fields,
             r#"<card:prop-filter name="{name}"><card:text-match collation="i;unicode-casemap" match-type="contains">{query}</card:text-match></card:prop-filter>"#
@@ -809,7 +809,8 @@ impl CardDavClient {
 
     /// Search an address book and fetch the first `limit` matches in href
     /// order, rendered in `version` when one is given. The flag is false when
-    /// there are more matches.
+    /// there are more matches, or may be because the book is too large to
+    /// compare every card.
     pub async fn search_contacts(
         &self,
         token: &str,
@@ -828,36 +829,36 @@ impl CardDavClient {
                 "search query is too long or contains an XML control character".to_owned(),
             ));
         }
-        // The searched fields of every card, compared here. Only a book too
-        // large for that is left to the server's own, coarser search.
+        // The searched fields of every card, compared here. What a book too
+        // large for that leaves out is left to the server's own, coarser
+        // search.
         let fields = search_body(
             &partial_address_data_element(SEARCH_PROPERTIES, SCAN_VERSION),
             "<card:filter/>",
         );
-        let (found, wanted) = match self.report(token, addressbook_href, &fields).await {
-            Err(CardDavError::TooLarge) => {
-                let body = search_body("", &server_filter(query));
-                (self.report(token, addressbook_href, &body).await?, None)
-            }
-            answered => (answered?, Some(Query::new(query))),
+        let cut = |item: &ParsedDavResponse| {
+            item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16())
         };
-        let mut complete = true;
-        let mut hrefs = Vec::new();
-        for item in found {
-            if item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16()) {
-                complete = false;
-                continue;
+        let (mut found, mut complete) = match self.report(token, addressbook_href, &fields).await {
+            Err(CardDavError::TooLarge) => (Vec::new(), false),
+            answered => {
+                let found = answered?;
+                let complete = !found.iter().any(cut);
+                (found, complete)
             }
-            let Some(href) = item.href else { continue };
-            let matches = wanted.as_ref().is_none_or(|wanted| {
-                item.address_data
-                    .and_then(|card| VCard::parse(&ensure_version(&card)).ok())
-                    .is_some_and(|card| wanted.matches(&typed::view(&card)))
-            });
-            if matches {
-                hrefs.push(href);
-            }
+        };
+        let wanted = Query::new(query);
+        found.retain(|item| {
+            item.address_data
+                .as_ref()
+                .is_some_and(|card| wanted.matches(card))
+        });
+        if !complete {
+            let body = search_body("", &server_filter(query));
+            found.extend(self.report(token, addressbook_href, &body).await?);
         }
+        found.retain(|item| !cut(item));
+        let mut hrefs: Vec<String> = found.into_iter().filter_map(|item| item.href).collect();
         hrefs.sort();
         hrefs.dedup();
         complete &= hrefs.len() <= limit;
@@ -1807,41 +1808,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_book_too_large_to_compare_here_is_searched_by_the_server() {
-        let server = MockServer::start().await;
-        let multistatus = |body: String| {
-            ResponseTemplate::new(207).set_body_string(format!(
-                r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">{body}</d:multistatus>"#
-            ))
+    async fn what_a_large_book_leaves_out_is_searched_by_the_server() {
+        let item = |name: &str, card: &str| {
+            format!(
+                "<d:response><d:href>/dav/card/u/default/{name}.vcf</d:href><d:propstat><d:prop><d:getetag>1</d:getetag><card:address-data>{card}</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
         };
-        let href = "<d:href>/dav/card/u/default/a.vcf</d:href>";
-        for (part, answer) in [
-            ("<card:filter/>", "x".repeat(2000)),
+        let cut = "<d:response><d:href>/dav/card/u/default/</d:href><d:status>HTTP/1.1 507 Insufficient Storage</d:status><d:error><d:number-of-matches-within-limits/></d:error></d:response>";
+        for (fields, expected) in [
+            // Over the size cap, and cut by the server at its own limit.
+            ("x".repeat(3000), vec!["z"]),
             (
-                "text-match",
-                format!(
-                    "<d:response>{href}<d:propstat><d:prop><d:getetag>1</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-                ),
-            ),
-            (
-                "addressbook-multiget",
-                format!(
-                    "<d:response>{href}<d:propstat><d:prop><d:getetag>1</d:getetag><card:address-data>card</card:address-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-                ),
+                item("a", "FN:Ada") + &item("b", "FN:Bob") + cut,
+                vec!["a", "z"],
             ),
         ] {
-            Mock::given(method("REPORT"))
-                .and(wiremock::matchers::body_string_contains(part))
-                .respond_with(multistatus(answer))
-                .mount(&server)
-                .await;
+            let server = MockServer::start().await;
+            let cards: String = expected.iter().map(|name| item(name, "card")).collect();
+            for (part, answer) in [
+                ("<card:filter/>", fields),
+                ("text-match", item("z", "")),
+                ("addressbook-multiget", cards),
+            ] {
+                Mock::given(method("REPORT"))
+                    .and(wiremock::matchers::body_string_contains(part))
+                    .respond_with(ResponseTemplate::new(207).set_body_string(format!(
+                        r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">{answer}</d:multistatus>"#
+                    )))
+                    .mount(&server)
+                    .await;
+            }
+            let (cards, complete) = CardDavClient::new(&server.uri(), None, 2000)
+                .unwrap()
+                .search_contacts("t", "/dav/card/u/default/", "Ada", None, 5)
+                .await
+                .unwrap();
+            let hrefs: Vec<&str> = cards.iter().map(|card| card.href.as_str()).collect();
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|name| format!("/dav/card/u/default/{name}.vcf"))
+                .collect();
+            assert_eq!(
+                (hrefs, complete),
+                (expected.iter().map(String::as_str).collect(), false)
+            );
         }
-        let (cards, complete) = CardDavClient::new(&server.uri(), None, 1000)
-            .unwrap()
-            .search_contacts("t", "/dav/card/u/default/", "Ada", None, 5)
-            .await
-            .unwrap();
-        assert_eq!((cards[0].vcard.as_str(), complete), ("card", true));
     }
 
     #[tokio::test]

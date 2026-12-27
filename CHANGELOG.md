@@ -3,7 +3,7 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
-## [0.7.0] - 2026-12-27
+## [0.7.0] - 2026-12-28
 
 ### Added
 
@@ -16,13 +16,18 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Changed
 
 - A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
-- `search_contacts` finds text in the middle of a word (`anna` in Johanna), words in any order, names without their accents (`jurgen` for Jürgen) and phone numbers however they are written (`+6561234567` for `+65 6123 4567`). Before, it found only the start of a word.
+- `search_contacts` finds text in the middle of a word (`anna` in Johanna), words in any order, names without their accents (`jurgen` for Jürgen) and phone numbers however they are written (`+6561234567` for `+65 6123 4567`). Before, it found only the start of a word. In an address book too large to compare every card (2000 cards by default on Stalwart), the rest is searched the old way and `complete` is false.
 - "Not found" says where to get the right address.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.
-- `list_contacts` and `search_contacts` no longer give every value a second time under `properties`. `get_contact` and `sync_contacts` still return the whole card.
+- `list_contacts` and `search_contacts` no longer give every value a second time under `properties`. Details such as the service of a chat address or a custom label may be missing there; `get_contact` and `sync_contacts` still return the whole card.
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
 - A new session no longer builds the tool list again.
+
+### Fixed
+
+- An error no longer repeats an oversized argument in full.
+- A wrong email, phone, URL or IMPP entry gets a message that says which form is expected.
 
 ## [0.6.0] - 2026-12-25
 

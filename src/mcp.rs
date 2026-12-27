@@ -29,7 +29,7 @@ use crate::contact_page;
 use crate::contact_sync;
 use crate::contact_write::{self, map_carddav_err};
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
-use crate::missing::missing_arguments;
+use crate::missing::{missing_arguments, short_errors};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::vcard::typed::{self, ContactPatch, ContactView};
@@ -468,7 +468,8 @@ pub struct UpcomingBirthdaysResult {
 pub struct ContactsResult {
     pub contacts: Vec<ContactSummary>,
     /// False when more contacts may match: `limit` was reached (raise it or
-    /// narrow the query), or an address book could no longer be read.
+    /// narrow the query), an address book is too large to compare every card,
+    /// or one could no longer be read.
     pub complete: bool,
 }
 
@@ -671,7 +672,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only what no other field shows; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
+        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
         annotations(
             title = "List contacts",
             read_only_hint = true,
@@ -796,7 +797,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only what no other field shows; `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -1167,9 +1168,8 @@ impl ServerHandler for CardDavMcpService {
         ) {
             return Ok(answer.into());
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        let call = ToolCallContext::new(self, request, context);
+        short_errors(self.tool_router.call(call).await)
     }
 
     async fn list_tools(
