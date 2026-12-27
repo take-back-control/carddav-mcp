@@ -145,7 +145,9 @@ fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolRes
     let json = serde_json::to_value(value).map_err(|error| {
         ErrorData::internal_error(format!("serialize tool result: {error}"), None)
     })?;
-    Ok(rmcp::model::CallToolResult::structured(json))
+    Ok(rmcp::model::CallToolResult::structured(
+        crate::answer::without_empty_fields(json),
+    ))
 }
 
 fn missing_identity_err() -> ErrorData {
@@ -667,7 +669,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
+        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only what no other field shows; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
         annotations(
             title = "List contacts",
             read_only_hint = true,
@@ -792,7 +794,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, or organisation in one or all address books.",
+        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only what no other field shows; `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -850,7 +852,7 @@ impl CardDavMcpService {
                     result => result.map_err(map_carddav_err)?,
                 };
                 complete &= all;
-                contacts.extend(matches.into_iter().map(contact_summary));
+                contacts.extend(matches.into_iter().map(listed_contact));
             }
             count = Some(contacts.len());
             structured_result(&ContactsResult { contacts, complete })
@@ -1257,7 +1259,7 @@ fn write_result(written: contact_write::Written) -> ContactWriteResult {
 /// it is derived here, once, from the presence of a next cursor.
 fn page_result(page: contact_page::PageOutput) -> ContactPageResult {
     ContactPageResult {
-        contacts: page.contacts.into_iter().map(contact_summary).collect(),
+        contacts: page.contacts.into_iter().map(listed_contact).collect(),
         complete: page.next_cursor.is_none(),
         next_cursor: page.next_cursor,
         total: page.total,
@@ -1277,6 +1279,14 @@ fn sync_result(output: contact_sync::SyncOutput) -> ContactSyncResult {
         initial: output.initial,
         changes: output.changes,
         missing: output.missing,
+    }
+}
+
+fn listed_contact(contact: DavContact) -> ContactSummary {
+    let summary = contact_summary(contact);
+    ContactSummary {
+        contact: summary.contact.without_repeats(),
+        ..summary
     }
 }
 
@@ -1594,6 +1604,36 @@ mod tests {
             json["emails"].as_array().unwrap().is_empty(),
             "typed fields are flattened"
         );
+    }
+
+    #[test]
+    fn a_listed_contact_says_nothing_twice_and_loses_nothing() {
+        let contact = || {
+            DavContact {
+            href: "/x.vcf".to_owned(),
+            etag: None,
+            vcard: "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:1\r\nFN:Ada\r\nN:L;Ada;;;\r\nNOTE:a\r\nNOTE:b\r\nitem1.TEL:+1\r\nitem1.X-ABLabel:Boat\r\nitem2.X-SOCIALPROFILE:https://a\r\nitem2.X-ABLabel:Site\r\nBDAY:soon\r\nTZ:+01:00\r\nEND:VCARD\r\n".to_owned(),
+        }
+        };
+        let kept = |summary: &ContactSummary| {
+            summary
+                .contact
+                .properties
+                .iter()
+                .map(|property| property.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let listed = listed_contact(contact());
+        // The second note, the unreadable date and a label still in use.
+        assert_eq!(
+            kept(&listed),
+            ["NOTE", "X-SOCIALPROFILE", "X-ABLABEL", "BDAY", "TZ"]
+        );
+        assert_eq!(
+            listed.contact.phone_entries[0].label.as_deref(),
+            Some("Boat")
+        );
+        assert_eq!(kept(&contact_summary(contact())).len(), 11);
     }
 
     #[test]

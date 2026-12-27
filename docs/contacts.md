@@ -3,7 +3,8 @@
 Contacts are vCards, and an update keeps everything it does not change. Every returned contact has
 typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
 `birthday`, `anniversary`, `organization`, `related`, `photo`, ...), a
-`properties` list holding the whole card with parameters. The bytes of an
+`properties` list holding the whole card with parameters. In `list_contacts`
+and `search_contacts` that list holds only what no typed field shows. The bytes of an
 embedded photo, logo or sound are left out and only their size is given. A card
 that cannot be parsed comes back as text in `vcard`, with `parse_error`.
 

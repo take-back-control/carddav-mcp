@@ -10,7 +10,7 @@ Three interfaces sit on top of one lossless model (`src/vcard/mod.rs`):
 - **Typed fields** on `create_contact` / `update_contact` input and on every
   contact returned by `list_contacts` / `search_contacts`. Each typed field
   owns exactly one property name (two where Apple spells it differently).
-- **`properties`** on every returned contact: the whole card, in order, with
+- **`properties`** on every returned contact (`list_contacts` and `search_contacts`: only what no typed field shows): the whole card, in order, with
   parameters and decoded values; embedded media by size only. `set_properties` / `remove_properties` on
   input write any property by name, including extensions.
 - **`vcard`**: the raw text, returned only for a card that cannot be parsed.

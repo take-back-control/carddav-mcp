@@ -4,6 +4,7 @@
 //! and the validated bearer is forwarded verbatim to Stalwart on every DAV
 //! call. The service is stateless apart from bounded in-memory caches/sessions.
 
+mod answer;
 mod audit;
 mod auth;
 mod birthday;

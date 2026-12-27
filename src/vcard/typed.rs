@@ -405,6 +405,61 @@ pub fn view(card: &VCard) -> ContactView {
     view
 }
 
+impl ContactView {
+    /// For lists: `properties` keeps only what no typed field shows, so a
+    /// contact does not say everything twice.
+    pub fn without_repeats(mut self) -> Self {
+        const EVERY: &[&str] = &[
+            "EMAIL",
+            "TEL",
+            "IMPP",
+            "URL",
+            "ADR",
+            "NICKNAME",
+            "CATEGORIES",
+            "LANG",
+            "RELATED",
+            apple::RELATED_NAMES,
+            apple::ADR_COUNTRY,
+        ];
+        let mut shown_once = vec![
+            "UID", "FN", "N", "ORG", "TITLE", "ROLE", "NOTE", "REV", "PHOTO", "GENDER",
+        ];
+        if self.kind.is_some() {
+            shown_once.extend(["KIND", apple::KIND]);
+        }
+        if self.birthday.is_some() {
+            shown_once.push("BDAY");
+        }
+        if self.anniversary.is_some() {
+            shown_once.push("ANNIVERSARY");
+        }
+        self.properties.retain(|property| {
+            let name = property.name.as_str();
+            if let Some(at) = shown_once.iter().position(|shown| *shown == name) {
+                shown_once.swap_remove(at);
+                return false;
+            }
+            !EVERY.contains(&name)
+        });
+        // A label belongs to the property it is grouped with.
+        let labelled: Vec<String> = self
+            .properties
+            .iter()
+            .filter(|property| !property.name.eq_ignore_ascii_case(apple::LABEL))
+            .filter_map(|property| property.group.clone())
+            .collect();
+        self.properties.retain(|property| {
+            !property.name.eq_ignore_ascii_case(apple::LABEL)
+                || property
+                    .group
+                    .as_ref()
+                    .is_none_or(|group| labelled.contains(group))
+        });
+        self
+    }
+}
+
 fn view_contact_points(card: &VCard, view: &mut ContactView) {
     view.email_entries = entries_of(card, "EMAIL");
     view.phone_entries = entries_of(card, "TEL");
