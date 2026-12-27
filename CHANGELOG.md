@@ -3,6 +3,12 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
+## [Unreleased]
+
+### Changed
+
+- A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.
+
 ## [0.8.0] - 2026-12-28
 
 ### Changed
