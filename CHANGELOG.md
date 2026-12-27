@@ -11,6 +11,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 - `CARDDAV_MCP_READ_ONLY`, `CARDDAV_MCP_TOOLS` and `CARDDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
 - `--check-config` checks the settings and prints which tools are on, without starting the server.
 - The server's address shows a page with instructions for connecting when opened in a browser.
+- A sign-in error shows a readable page in a browser. Apps get the same answer as before.
 
 ### Changed
 

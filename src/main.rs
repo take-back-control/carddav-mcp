@@ -13,6 +13,7 @@ mod config;
 mod contact_page;
 mod contact_sync;
 mod contact_write;
+mod error_page;
 mod last_used;
 mod logto_oidc;
 mod mcp;
@@ -103,6 +104,8 @@ async fn main() -> Result<()> {
 fn check_config() -> Result<()> {
     let config = Config::from_env()?;
     let tools = CardDavMcpService::router(&config.tool_access)?.list_all();
+    // Also finds mistakes that only show when the parts are put together.
+    drop(build_app(config.clone())?);
     println!("Settings are valid.");
     println!(
         "Address:    {}",
@@ -252,6 +255,7 @@ fn build_router(
                 .route("/authorize", get(oauth_proxy::authorize))
                 .route("/oauth/callback", get(oauth_proxy::callback))
                 .route("/token", post(oauth_proxy::token))
+                .layer(middleware::from_fn(error_page::readable))
                 .with_state(oauth_proxy::OAuthProxyState::new(
                     &config.authorization_server,
                     &config.resource_url,

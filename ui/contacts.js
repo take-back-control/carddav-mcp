@@ -9,24 +9,26 @@ function birthday(text) {
 }
 const labelled = (entry) => { const kind = entry.label || (entry.types || []).filter((t) => !/^(pref|voice|internet)$/i.test(t)).join(", ").toLowerCase().replace("cell", "mobile"); return entry.value + (kind ? ` (${kind})` : ""); };
 const lines = (entries, plain) => (entries?.length ? entries.map(labelled) : plain || []).join("\n");
-const postal = (a) => [a.street, [a.postal_code, a.locality].filter(Boolean).join(" "), a.region, a.country].map((x) => (Array.isArray(x) ? x.join(" ") : x)).filter(Boolean).join("\n");
+const postal = (a) => [a.po_box, a.extended, a.street, [a.postal_code, a.locality].filter(Boolean).join(" "), a.region, a.country].map((x) => (Array.isArray(x) ? x.join(" ") : x)).filter(Boolean).join("\n");
 function details(c) {
   const rows = [["Email", lines(c.email_entries, c.emails)], ["Phone", lines(c.phone_entries, c.phones)], ["Work", [c.title, c.role, c.organization, ...(c.organization_units || [])].filter(Boolean).join(", ")],
     ["Address", (c.addresses || []).map(postal).filter(Boolean).join("\n\n")], ["Birthday", birthday(c.birthday)], ["Anniversary", birthday(c.anniversary)], ["Web", (c.urls || []).map((u) => u.value).join("\n")],
     ["Groups", (c.categories || []).join(", ")], ["Note", c.note], ["Problem", c.parse_error]].filter(([, value]) => value);
   return h("dl", {}, rows.length ? rows.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]) : h("dd", {}, "No more details."));
 }
-function person(c, key, sub, right, soon) {
-  const open = state.open === key, name = nameOf(c), body = !soon && right === undefined;
-  return h("div", { class: "c" + (soon ? " soon" : "") }, h("button", { "data-key": key, "aria-expanded": String(open), onclick: () => { state.open = open ? null : key; draw(key); } },
-    h("span", { class: "a", "aria-hidden": "true" }, initials(name)), h("span", { class: "n" }, h("strong", {}, name), sub && h("small", {}, sub)), right && h("span", { class: "r" }, right)), open && body && details(c));
+function person(c, key, sub) {
+  const open = state.open === key, name = nameOf(c);
+  return h("div", { class: "c" }, h("button", { "data-key": key, "aria-expanded": String(open), onclick: () => { state.open = open ? null : key; draw(key); } },
+    h("span", { class: "a", "aria-hidden": "true" }, initials(name)), h("span", { class: "n" }, h("strong", {}, name), sub && h("small", {}, sub))), open && details(c));
 }
 function birthdays(list) {
+  const d = state.data, missing = (d.unparseable_birthdays || 0) + (d.unparseable_cards || 0) + (d.unreadable_books || 0);
   const day = (d) => (d === 0 ? "Today" : d === 1 ? "Tomorrow" : `in ${d} days`);
-  return [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Birthdays"), h("span", { class: "muted" }, `Next ${state.data.days} days`))),
+  return [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Birthdays"), h("span", { class: "muted" }, d.days === 1 ? "Next day" : `Next ${d.days} days`))),
     list.length ? list.map((b) => h("div", { class: "c" + (b.days_until < 2 ? " soon" : "") }, h("button", { disabled: true, style: { cursor: "default" } }, h("span", { class: "a", "aria-hidden": "true" }, initials(b.full_name || "?")),
       h("span", { class: "n" }, h("strong", {}, b.full_name || "No name"), h("small", {}, birthday("--" + b.month_day) + (b.turning ? `, turns ${b.turning}` : ""))), h("span", { class: "r" }, day(b.days_until)))))
-      : h("p", { class: "note" }, "No birthdays in this period.")];
+      : h("p", { class: "note" }, "No birthdays in this period."),
+    missing ? h("p", { class: "muted" }, "Some contacts could not be read, so birthdays may be missing.") : ""];
 }
 const plain = (text) => String(text).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 function draw(focus) {
@@ -37,12 +39,12 @@ function draw(focus) {
   if (all.length === 1 && !d.contacts) state.open = "0";
   const found = all.map((c, i) => [c, String(i)]).filter(([c]) => !want || plain([nameOf(c), c.organization, ...(c.emails || []), ...(c.phones || [])].join(" ")).includes(want));
   const search = all.length > 8 && h("input", { type: "search", placeholder: "Find", "aria-label": "Find in this list", "data-key": "find", value: state.find });
-  if (search) search.addEventListener("input", () => { state.find = search.value; state.shown = 50; draw("find"); });
+  if (search) for (const type of ["input", "compositionend"]) search.addEventListener(type, (event) => { if (event.isComposing) return; state.find = search.value; state.shown = 50; draw("find"); });
   if (!all.length) return show(h("p", { class: "note" }, "No contacts found."));
   show(...(d.contacts ? [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Contacts"), h("span", { class: "muted" }, d.total > all.length ? `${all.length} of ${d.total}` : `${all.length}${d.complete === false ? ", more exist" : ""}`)), search || "")] : []),
     ...found.slice(0, state.shown).map(([c, key]) => person(c, key, [c.organization !== nameOf(c) && c.organization, c.emails?.[0] || c.phones?.[0]].filter(Boolean).join(" · "))),
     ...(found.length ? [] : [h("p", { class: "note" }, "Nothing matches.")]),
-    ...(found.length > state.shown ? [h("p", { style: { "text-align": "center" } }, h("button", { class: "btn", onclick: () => { state.shown += 50; draw(); } }, "Show more"))] : []));
-  if (focus) { const el = app.querySelector(`[data-key="${CSS.escape(focus)}"]`); el?.focus(); if (focus === "find") el?.setSelectionRange(state.find.length, state.find.length); }
+    found.length > state.shown ? showMore(() => { state.shown += 50; draw(); }) : "");
+  focusOn(focus);
 }
 start({ name: "contacts", result: (data) => { state.data = data; draw(); }, redraw: () => draw() });
