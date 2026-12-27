@@ -16,6 +16,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Changed
 
 - A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
+- `search_contacts` finds text in the middle of a word (`anna` in Johanna), words in any order, names without their accents (`jurgen` for Jürgen) and phone numbers however they are written (`+6561234567` for `+65 6123 4567`). Before, it found only the start of a word.
 - "Not found" says where to get the right address.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.

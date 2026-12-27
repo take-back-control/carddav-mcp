@@ -12,6 +12,7 @@ mod birthday_scan;
 mod carddav_client;
 mod config;
 mod contact_page;
+mod contact_search;
 mod contact_sync;
 mod contact_write;
 mod error_page;

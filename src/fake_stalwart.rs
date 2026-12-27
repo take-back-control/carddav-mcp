@@ -773,12 +773,7 @@ impl Respond for Responder {
             "REPORT" if String::from_utf8_lossy(&request.body).contains("addressbook-multiget") => {
                 let body = String::from_utf8(request.body.clone()).unwrap();
                 state.reports.push(body.clone());
-                let names: Vec<String> = body
-                    .split("<card:prop name=\"")
-                    .skip(1)
-                    .filter_map(|rest| rest.split('"').next())
-                    .map(ToOwned::to_owned)
-                    .collect();
+                let names = partial_names(&body);
                 let version = body
                     .split("address-data")
                     .nth(1)
@@ -851,7 +846,9 @@ impl Respond for Responder {
                     let data = if body.contains("address-data") {
                         // Stalwart writes the line ends as character
                         // references, so the CRLF survives XML parsing.
-                        let card = state.render(&card_path, version).unwrap();
+                        let card = state
+                            .render_partial(&card_path, version, &partial_names(&body))
+                            .unwrap();
                         let card =
                             crate::carddav_client::escape_xml(&card).replace("\r\n", "&#13;&#10;");
                         format!("<card:address-data>{card}</card:address-data>")
@@ -871,4 +868,13 @@ impl Respond for Responder {
             _ => ResponseTemplate::new(405),
         }
     }
+}
+
+/// The properties a partial `address-data` asks for.
+fn partial_names(body: &str) -> Vec<String> {
+    body.split("<card:prop name=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .map(ToOwned::to_owned)
+        .collect()
 }

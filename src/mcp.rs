@@ -335,7 +335,8 @@ pub struct ContactSyncResult {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchContactsParams {
-    /// Text matched case-insensitively against name, email, phone, and organisation.
+    /// Text to find in name, email, phone, and organisation. Case and accents do not matter,
+    /// words may come in any order, and phone numbers in any notation.
     pub query: String,
     /// Optional address-book href. Omit to search every address book.
     #[serde(default)]

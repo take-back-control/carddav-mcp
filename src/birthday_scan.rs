@@ -34,7 +34,7 @@ pub const SCAN_PAGE: usize = 50;
 /// The version the partial cards are requested in. Either would do: the
 /// date parser reads both forms, and Apple's `X-APPLE-OMIT-YEAR` parameter
 /// travels as a parameter of `BDAY` in both.
-const SCAN_VERSION: Version = Version::V3;
+pub const SCAN_VERSION: Version = Version::V3;
 
 /// A card whose birthday falls inside the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +149,7 @@ fn display_name(card: &VCard) -> Option<String> {
 /// which is the version the server rendered in. Lines are read unfolded, as
 /// `VCard::parse` reads them, so a folded value that happens to continue
 /// with `VERSION:` is not mistaken for the property.
-fn ensure_version(vcard: &str) -> String {
+pub fn ensure_version(vcard: &str) -> String {
     let lines = syntax::unfold(vcard);
     let is_version = |line: &String| {
         line.split([':', ';'])
