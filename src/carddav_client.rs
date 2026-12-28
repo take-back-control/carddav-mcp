@@ -4,7 +4,7 @@
 //! request. No app password, shared credential, or server-side contact store
 //! exists in this service.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use tracing::{debug, warn};
 use std::fmt::Write as _;
 
 use crate::birthday_scan::SCAN_VERSION;
-use crate::contact_search::{Query, SEARCH_PROPERTIES};
+use crate::contact_search::{Match, Query, SEARCH_PROPERTIES};
 use crate::upstream;
 use crate::vcard::Version;
 
@@ -135,10 +135,10 @@ fn search_body(address_data: &str, filter: &str) -> String {
 }
 
 /// The search left to the server.
-fn server_filter(query: &str) -> String {
+fn server_filter(properties: &[&str], query: &str) -> String {
     let query = escape_xml(query);
     let mut fields = String::new();
-    for name in ["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG"] {
+    for name in properties {
         let _ = write!(
             fields,
             r#"<card:prop-filter name="{name}"><card:text-match collation="i;unicode-casemap" match-type="contains">{query}</card:text-match></card:prop-filter>"#
@@ -834,14 +834,17 @@ impl CardDavClient {
         Ok(contacts)
     }
 
-    /// Search an address book and fetch the first `limit` matches in href
-    /// order, rendered in `version` when one is given. The flag is false when
-    /// there are more matches, or may be because the book is too large to
-    /// compare every card.
+    /// Search address books and fetch the first `limit` matches, rendered in
+    /// `version` when one is given: first those by name, email, phone or
+    /// organisation, then those by address, each in the order of the books and
+    /// hrefs. The flag is false when there are more matches, or may be because
+    /// a book is too large to compare every card, or, with `skip_unreadable`,
+    /// because one could not be read.
     pub async fn search_contacts(
         &self,
         token: &str,
-        addressbook_href: &str,
+        books: &[String],
+        skip_unreadable: bool,
         query: &str,
         version: Option<Version>,
         limit: usize,
@@ -856,6 +859,59 @@ impl CardDavClient {
                 "search query is too long or contains an XML control character".to_owned(),
             ));
         }
+        let mut complete = true;
+        let mut found: Vec<(Match, usize, String)> = Vec::new();
+        for (index, book) in books.iter().enumerate() {
+            let direct = found.iter().filter(|(kind, ..)| *kind == Match::Direct);
+            if direct.count() >= limit {
+                complete = false;
+                break;
+            }
+            let (matches, all) = match self.matches_in(token, book, query).await {
+                Err(error) if skip_unreadable && error.is_unreadable_book() => {
+                    complete = false;
+                    continue;
+                }
+                result => result?,
+            };
+            complete &= all;
+            found.extend(matches.into_iter().map(|(href, kind)| (kind, index, href)));
+        }
+        found.sort();
+        complete &= found.len() <= limit;
+        found.truncate(limit);
+
+        let mut contacts = Vec::with_capacity(found.len());
+        for (index, book) in books.iter().enumerate() {
+            let hrefs: Vec<String> = found
+                .iter()
+                .filter(|(_, of, _)| *of == index)
+                .map(|(.., href)| href.clone())
+                .collect();
+            if hrefs.is_empty() {
+                continue;
+            }
+            match self.multiget_contacts(token, book, &hrefs, version).await {
+                Err(error) if skip_unreadable && error.is_unreadable_book() => complete = false,
+                fetched => contacts.extend(fetched?),
+            }
+        }
+        let places: HashMap<&str, usize> = found
+            .iter()
+            .enumerate()
+            .map(|(place, (.., href))| (href.as_str(), place))
+            .collect();
+        contacts.sort_by_key(|contact| places.get(contact.href.as_str()).copied());
+        Ok((contacts, complete))
+    }
+
+    /// The hrefs of all matches in one book, each once.
+    async fn matches_in(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        query: &str,
+    ) -> Result<(BTreeMap<String, Match>, bool), CardDavError> {
         // The searched fields of every card, compared here. What a book too
         // large for that leaves out is left to the server's own, coarser
         // search.
@@ -866,34 +922,38 @@ impl CardDavClient {
         let cut = |item: &ParsedDavResponse| {
             item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16())
         };
-        let (mut found, mut complete) = match self.report(token, addressbook_href, &fields).await {
+        let (scanned, complete) = match self.report(token, addressbook_href, &fields).await {
             Err(CardDavError::TooLarge) => (Vec::new(), false),
             answered => {
-                let found = answered?;
-                let complete = !found.iter().any(cut);
-                (found, complete)
+                let scanned = answered?;
+                let complete = !scanned.iter().any(cut);
+                (scanned, complete)
             }
         };
         let wanted = Query::new(query);
-        found.retain(|item| {
-            item.address_data
-                .as_ref()
-                .is_some_and(|card| wanted.matches(card))
-        });
+        let mut found: BTreeMap<String, Match> = scanned
+            .into_iter()
+            .filter(|item| !cut(item))
+            .filter_map(|item| Some((item.href?, wanted.matches(&item.address_data?)?)))
+            .collect();
         if !complete {
-            let body = search_body("", &server_filter(query));
-            found.extend(self.report(token, addressbook_href, &body).await?);
+            for (properties, kind) in [
+                (
+                    &SEARCH_PROPERTIES[..SEARCH_PROPERTIES.len() - 1],
+                    Match::Direct,
+                ),
+                (&["ADR"][..], Match::Address),
+            ] {
+                let body = search_body("", &server_filter(properties, query));
+                let answered = self.report(token, addressbook_href, &body).await?;
+                for href in answered.into_iter().filter(|item| !cut(item)) {
+                    if let Some(href) = href.href {
+                        found.entry(href).or_insert(kind);
+                    }
+                }
+            }
         }
-        found.retain(|item| !cut(item));
-        let mut hrefs: Vec<String> = found.into_iter().filter_map(|item| item.href).collect();
-        hrefs.sort();
-        hrefs.dedup();
-        complete &= hrefs.len() <= limit;
-        hrefs.truncate(limit);
-        let contacts = self
-            .multiget_contacts(token, addressbook_href, &hrefs, version)
-            .await?;
-        Ok((contacts, complete))
+        Ok((found, complete))
     }
 
     async fn query_contacts(
@@ -1878,7 +1938,14 @@ mod tests {
         let search = async |cap, limit| {
             CardDavClient::new(&fake.server.uri(), None, cap)
                 .unwrap()
-                .search_contacts("t", "/dav/card/u/default/", "Ada", None, limit)
+                .search_contacts(
+                    "t",
+                    &["/dav/card/u/default/".to_owned()],
+                    false,
+                    "Ada",
+                    None,
+                    limit,
+                )
                 .await
                 .map(|(cards, complete)| {
                     let hrefs: Vec<String> = cards.into_iter().map(|card| card.href).collect();
@@ -1902,6 +1969,46 @@ mod tests {
                 .count()
         };
         assert_eq!(reports().await, 4);
+    }
+
+    #[tokio::test]
+    async fn who_only_lives_there_comes_after_the_names_of_every_book() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let card = |name: &str, street: &str| {
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{name}\r\nFN:{name}\r\nN:;{name};;;\r\n\
+                 ADR:;;{street} 1;Bonn;;53111;\r\nEND:VCARD\r\n"
+            )
+        };
+        for (path, name, street) in [
+            ("default/a", "Anna", "Paulstr"),
+            ("default/b", "Paula", "Weg"),
+            ("work/c", "Paul", "Allee"),
+        ] {
+            let path = format!("/dav/card/u/{path}.vcf");
+            fake.with(|state| state.seed(&path, &card(name, street)));
+        }
+        let books = ["/dav/card/u/default/", "/dav/card/u/work/"].map(str::to_owned);
+        let client = CardDavClient::new(&fake.server.uri(), None, 1024 * 1024).unwrap();
+        for (query, limit, expected, all) in [
+            ("paul", 5, vec!["default/b", "work/c", "default/a"], true),
+            ("paul", 2, vec!["default/b", "work/c"], false),
+            // The second book is not asked any more.
+            ("paul", 1, vec!["default/b"], false),
+            ("bonn", 5, vec!["default/a", "default/b", "work/c"], true),
+            ("bonn", 2, vec!["default/a", "default/b"], false),
+        ] {
+            let (cards, complete) = client
+                .search_contacts("t", &books, true, query, None, limit)
+                .await
+                .unwrap();
+            let hrefs: Vec<String> = cards.into_iter().map(|card| card.href).collect();
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|name| format!("/dav/card/u/{name}.vcf"))
+                .collect();
+            assert_eq!((hrefs, complete), (expected, all), "{query} {limit}");
+        }
     }
 
     #[tokio::test]
@@ -1937,7 +2044,14 @@ mod tests {
             }
             let (cards, complete) = CardDavClient::new(&server.uri(), None, 2000)
                 .unwrap()
-                .search_contacts("t", "/dav/card/u/default/", "Ada", None, 5)
+                .search_contacts(
+                    "t",
+                    &["/dav/card/u/default/".to_owned()],
+                    false,
+                    "Ada",
+                    None,
+                    5,
+                )
                 .await
                 .unwrap();
             let hrefs: Vec<&str> = cards.iter().map(|card| card.href.as_str()).collect();

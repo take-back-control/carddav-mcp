@@ -335,7 +335,7 @@ pub struct ContactSyncResult {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchContactsParams {
-    /// Text to find in name, email, phone, and organisation. Case and accents do not matter,
+    /// Text to find in name, email, phone, organisation, and postal address. Case and accents do not matter,
     /// words may come in any order, and phone numbers in any notation.
     pub query: String,
     /// Optional address-book href. Omit to search every address book.
@@ -800,7 +800,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation or postal address in one or all address books; those found only by address come last. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -836,30 +836,19 @@ impl CardDavMcpService {
                     .await
                     .map_err(map_carddav_err)?
             };
-            let mut contacts = Vec::new();
-            let mut complete = true;
-            for href in hrefs {
-                let left = limit - contacts.len();
-                if left == 0 {
-                    complete = false;
-                    break;
-                }
-                let (matches, all) = match self
-                    .carddav
-                    .search_contacts(&token.0, &href, &params.query, params.version, left)
-                    .await
-                {
-                    Err(error)
-                        if params.addressbook_href.is_none() && error.is_unreadable_book() =>
-                    {
-                        complete = false;
-                        continue;
-                    }
-                    result => result.map_err(map_carddav_err)?,
-                };
-                complete &= all;
-                contacts.extend(matches.into_iter().map(listed_contact));
-            }
+            let (matches, complete) = self
+                .carddav
+                .search_contacts(
+                    &token.0,
+                    &hrefs,
+                    params.addressbook_href.is_none(),
+                    &params.query,
+                    params.version,
+                    limit,
+                )
+                .await
+                .map_err(map_carddav_err)?;
+            let contacts: Vec<_> = matches.into_iter().map(listed_contact).collect();
             count = Some(contacts.len());
             structured_result(&ContactsResult { contacts, complete })
         }

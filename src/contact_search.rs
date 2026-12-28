@@ -8,11 +8,21 @@ use crate::fold::fold;
 use crate::vcard::syntax;
 
 /// What the comparison reads of a card.
-pub const SEARCH_PROPERTIES: &[&str] = &["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG"];
+pub const SEARCH_PROPERTIES: &[&str] = &["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG", "ADR"];
 
 /// Shorter digit strings are compared as text only: they are in too many
 /// numbers.
 const MIN_PHONE_DIGITS: usize = 6;
+
+/// How a card matches. The first ones are listed first: `paul` means Paul and
+/// not everybody in Paulstraße.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Match {
+    /// By name, email, phone or organisation alone.
+    Direct,
+    /// Only together with a postal address.
+    Address,
+}
 
 pub struct Query {
     /// All of them must occur, in any order.
@@ -36,8 +46,9 @@ impl Query {
 
     /// Reads the card line by line, so a card that does not parse because of
     /// one bad name is still found.
-    pub fn matches(&self, card: &str) -> bool {
+    pub fn matches(&self, card: &str) -> Option<Match> {
         let mut text = String::new();
+        let mut addresses = String::new();
         let mut same_phone = false;
         for line in syntax::unfold(card) {
             let Some((head, value)) = line.split_once(':') else {
@@ -57,10 +68,20 @@ impl Query {
                     .phone
                     .as_ref()
                     .is_some_and(|wanted| same_number(&digits(&value), wanted));
-            text.push_str(&fold(&value));
-            text.push('\n');
+            let target = if name.eq_ignore_ascii_case("ADR") {
+                &mut addresses
+            } else {
+                &mut text
+            };
+            target.push_str(&fold(&value));
+            target.push('\n');
         }
-        same_phone || (!self.words.is_empty() && self.words.iter().all(|word| text.contains(word)))
+        let direct = |word: &String| text.contains(word);
+        if same_phone || (!self.words.is_empty() && self.words.iter().all(direct)) {
+            return Some(Match::Direct);
+        }
+        let anywhere = |word: &String| direct(word) || addresses.contains(word);
+        (!self.words.is_empty() && self.words.iter().all(anywhere)).then_some(Match::Address)
     }
 }
 
@@ -93,7 +114,7 @@ mod tests {
         END:VCARD\r\n";
 
     fn found(query: &str) -> bool {
-        Query::new(query).matches(CARD)
+        Query::new(query).matches(CARD).is_some()
     }
 
     #[test]
@@ -109,6 +130,23 @@ mod tests {
             assert!(found(query), "{query}");
         }
         assert!(!found("jürgen anna"));
+    }
+
+    #[test]
+    fn a_place_finds_who_lives_there_after_the_names() {
+        let anna = "FN:Anna Vogt\nADR;TYPE=HOME:;;Paulstra\u{df}e 4;K\u{f6}ln;;50667;Deutschland\n";
+        for (query, expected) in [
+            ("koln", Some(Match::Address)),
+            ("anna K\u{f6}ln", Some(Match::Address)),
+            ("50667", Some(Match::Address)),
+            ("paul", Some(Match::Address)),
+            ("vogt", Some(Match::Direct)),
+            ("bonn", None),
+            ("home", None),
+        ] {
+            assert_eq!(Query::new(query).matches(anna), expected, "{query}");
+        }
+        assert!(Match::Direct < Match::Address);
     }
 
     #[test]
@@ -141,7 +179,7 @@ mod tests {
     fn a_trunk_zero_in_brackets_does_not_matter() {
         let with_zero = "TEL:+49 (0)171 2345678";
         for query in ["+491712345678", "0171 2345678", "+49 (0)171 2345678"] {
-            assert!(Query::new(query).matches(with_zero), "{query}");
+            assert!(Query::new(query).matches(with_zero).is_some(), "{query}");
         }
         assert!(found("+49 (0)171 2345678"));
     }
@@ -158,7 +196,7 @@ mod tests {
         let card = "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nmy_item.TEL;X_Y=1:+65 6123 4567\nEND:VCARD\n";
         assert!(crate::vcard::VCard::parse(card).is_err());
         for query in ["lovelace", "+6561234567"] {
-            assert!(Query::new(query).matches(card), "{query}");
+            assert!(Query::new(query).matches(card).is_some(), "{query}");
         }
     }
 }

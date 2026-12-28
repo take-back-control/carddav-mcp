@@ -754,7 +754,14 @@ mod tests {
 
         // Asking the REPORT for 4.0 gets the 4.0 rendering back.
         let (four, _) = client
-            .search_contacts(TOKEN, BOOK, "Victor", Some(Version::V4), 1)
+            .search_contacts(
+                TOKEN,
+                &[BOOK.to_owned()],
+                false,
+                "Victor",
+                Some(Version::V4),
+                1,
+            )
             .await
             .unwrap();
         assert_eq!(four.len(), 1);
@@ -764,7 +771,7 @@ mod tests {
             Vec::<String>::new()
         );
         let (three, _) = client
-            .search_contacts(TOKEN, BOOK, "Victor", None, 1)
+            .search_contacts(TOKEN, &[BOOK.to_owned()], false, "Victor", None, 1)
             .await
             .unwrap();
         assert!(three[0].vcard.starts_with("BEGIN:VCARD\r\nVERSION:3.0\r\n"));
