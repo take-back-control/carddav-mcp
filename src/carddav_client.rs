@@ -1019,7 +1019,8 @@ impl CardDavClient {
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
                 Err(CardDavError::ChangeUnconfirmed)
             }
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(CardDavError::Conflict),
+            StatusCode::NOT_FOUND => Err(CardDavError::NotFound),
+            StatusCode::PRECONDITION_FAILED => Err(CardDavError::Conflict),
             status => Err(CardDavError::Upstream {
                 status: status.as_u16(),
             }),
@@ -1050,7 +1051,7 @@ impl CardDavClient {
                 etag: response.etag,
             }),
             StatusCode::NOT_FOUND => Err(CardDavError::NotFound),
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(CardDavError::Conflict),
+            StatusCode::PRECONDITION_FAILED => Err(CardDavError::Conflict),
             status => Err(CardDavError::Upstream {
                 status: status.as_u16(),
             }),
@@ -1072,7 +1073,7 @@ impl CardDavClient {
             }
             StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
             StatusCode::NOT_FOUND => Err(CardDavError::NotFound),
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(CardDavError::Conflict),
+            StatusCode::PRECONDITION_FAILED => Err(CardDavError::Conflict),
             status => Err(CardDavError::Upstream {
                 status: status.as_u16(),
             }),
@@ -1148,12 +1149,16 @@ impl CardDavClient {
         if status.is_success() && upstream::is_web_page(response.headers()) {
             return Err(CardDavError::WebPage);
         }
-        if status == StatusCode::FORBIDDEN {
+        if matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {
             let body = read_prefix(response, ERROR_SNIPPET_BYTES).await;
             if String::from_utf8_lossy(&body).contains("no-uid-conflict") {
                 return Err(CardDavError::InvalidData(
                     "a card with this UID already exists in the address book".to_owned(),
                 ));
+            }
+            if status == StatusCode::CONFLICT {
+                // RFC 4918 §9.7.1: the address book does not exist.
+                return Err(CardDavError::NotFound);
             }
             debug!("Stalwart CardDAV refused access to a resource (403)");
             return Err(CardDavError::Forbidden);
@@ -1814,6 +1819,21 @@ mod tests {
         assert!(update.is_err());
         assert!(client.delete_contact("t", "/away.vcf", None).await.is_err());
         assert!(foreign.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_contact_in_a_missing_book_is_not_a_conflict() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(409))
+            .mount(&server)
+            .await;
+        let client = CardDavClient::new(&server.uri(), None, 1024 * 1024).unwrap();
+        let error = client
+            .create_contact("t", "/dav/card/u/nope/", "a", "card")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CardDavError::NotFound), "{error}");
     }
 
     #[tokio::test]

@@ -269,6 +269,8 @@ fn apply_attributes(
         }
     }
 
+    apply_members(card, patch, ctx)?;
+
     match &patch.languages {
         Patch::Keep => {}
         Patch::Clear => replace(card, &["LANG"], Vec::new(), &mut ctx.touched),
@@ -366,7 +368,7 @@ fn apply_structured(
             None => by_name.push((input_name, properties)),
         }
     }
-    for (name, properties) in by_name {
+    for (name, mut properties) in by_name {
         // The same stored names a typed field for that property would own.
         match name.as_str() {
             "ANNIVERSARY" => {
@@ -390,12 +392,15 @@ fn apply_structured(
                 }
                 replace(card, &["KIND", apple::KIND], properties, &mut ctx.touched);
             }
-            "MEMBER" => replace(
-                card,
-                &["MEMBER", apple::MEMBER],
-                properties,
-                &mut ctx.touched,
-            ),
+            "MEMBER" => {
+                keep_apple_member(card, &mut properties);
+                replace(
+                    card,
+                    &["MEMBER", apple::MEMBER],
+                    properties,
+                    &mut ctx.touched,
+                );
+            }
             "ADR" => replace(
                 card,
                 &["ADR", apple::ADR_COUNTRY],
@@ -409,6 +414,49 @@ fn apply_structured(
         let name = name.trim().to_ascii_uppercase();
         replace(card, &[name.as_str()], Vec::new(), &mut ctx.touched);
     }
+    Ok(())
+}
+
+/// Stalwart hands a 3.0 group on as 4.0 with Apple's names, and does not
+/// translate `MEMBER` back, so an iPhone would no longer see who is in it.
+fn keep_apple_member(card: &VCard, members: &mut [Property]) {
+    if card.find(apple::KIND).is_some() {
+        for property in members {
+            apple::MEMBER.clone_into(&mut property.name);
+        }
+    }
+}
+
+fn apply_members(
+    card: &mut VCard,
+    patch: &ContactPatch,
+    ctx: &mut Context,
+) -> Result<(), VcardError> {
+    let Patch::Set(members) = &patch.members else {
+        return Ok(());
+    };
+    let is_group = typed::view(card).kind.as_deref() == Some("group");
+    if !members.is_empty() && !is_group {
+        return Err(VcardError::Invalid(
+            "only a group has `contact.members`; for a new group send `kind` `group` as well"
+                .to_owned(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let properties = members
+        .iter()
+        .map(|uid| typed::member_value(uid))
+        .filter(|value| seen.insert(value.clone()))
+        .map(|value| Property::new("MEMBER", value))
+        .collect();
+    let mut properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
+    keep_apple_member(card, &mut properties);
+    replace(
+        card,
+        &["MEMBER", apple::MEMBER],
+        properties,
+        &mut ctx.touched,
+    );
     Ok(())
 }
 
@@ -433,7 +481,8 @@ fn apply_removals(card: &mut VCard, patch: &ContactPatch, touched: &mut Vec<Stri
     if patch.anniversary == Patch::Clear {
         remove_anniversary(card, touched);
     }
-    let cleared_lists: [(bool, &[&str]); 9] = [
+    let cleared_lists: [(bool, &[&str]); 10] = [
+        (patch.members == Patch::Clear, &["MEMBER", apple::MEMBER]),
         (patch.nicknames == Patch::Clear, &["NICKNAME"]),
         (patch.categories == Patch::Clear, &["CATEGORIES"]),
         (patch.languages == Patch::Clear, &["LANG"]),
@@ -903,6 +952,41 @@ fn drop_orphaned_companions(card: &mut VCard, touched: &[String]) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[test]
+    fn a_group_keeps_apples_names_for_its_members() {
+        let mut card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:g\r\nFN:Altos\r\n\
+             X-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:a\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        assert_eq!(typed::view(&card).members, ["a"]);
+        let members = |uids: &[&str]| ContactPatch {
+            members: Patch::Set(uids.iter().map(ToString::to_string).collect()),
+            ..ContactPatch::default()
+        };
+        apply(&mut card, &members(&["a", "b", "urn:uuid:a"]), now()).unwrap();
+        assert_eq!(typed::view(&card).members, ["a", "b"]);
+        assert_eq!(card.find_all(apple::MEMBER).count(), 2);
+        assert_eq!(card.find_all("MEMBER").count(), 0);
+        assert!(typed::view(&card).without_repeats().properties.is_empty());
+        apply(&mut card, &members(&[]), now()).unwrap();
+        assert!(typed::view(&card).members.is_empty());
+
+        let person = ContactPatch {
+            full_name: Some("Jo".to_owned()),
+            ..members(&["a"])
+        };
+        assert!(create(&person, Version::V3, "p", now()).is_err());
+        let group = ContactPatch {
+            kind: Patch::Set("group".to_owned()),
+            ..person
+        };
+        let group = create(&group, Version::V3, "p", now()).unwrap();
+        assert_eq!(group.text(apple::MEMBER).as_deref(), Some("urn:uuid:a"));
+        let injected = members(&["a\r\nNOTE:x"]);
+        assert!(typed::validate(&injected, false).is_err());
+    }
+
     use super::super::PropertyValue;
     use super::super::fixtures;
     use super::super::typed::{EntryInput, Gender, PropertyView};

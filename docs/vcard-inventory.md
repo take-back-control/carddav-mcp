@@ -129,7 +129,7 @@ Typed: the input/output field, or `properties` when there is none.
 | `ROLE` | text | `role` | same | |
 | `LOGO` | raw | `properties` | as `PHOTO` | |
 | `ORG` | structured(n) | `organization`, `organization_units` | same | `SORT-AS` on `ORG` is refused downgrading. |
-| `MEMBER` | raw | `properties` | `X-ADDRESSBOOKSERVER-MEMBER` | |
+| `MEMBER` | raw | `members` | `X-ADDRESSBOOKSERVER-MEMBER` | Read and written as the `uid` of the contact. A card with `X-ADDRESSBOOKSERVER-KIND` keeps the X- spelling in 4.0 as well. |
 | `RELATED` | raw / text | `related` (`value`, `types`, `label`, `uri`) | `itemN.X-ABRELATEDNAMES` + `itemN.X-ABLabel` | Text relations with at most one type convert, with parameters such as `LANGUAGE`; a URI relation, several types, or a type that an existing label does not say are **refused** downgrading. Types ↔ Apple labels: parent, sibling, child, spouse, sweetheart (Partner), friend, co-worker/colleague, assistant, manager; neither type nor label gives Apple's `Other`. |
 | `CATEGORIES` | list | `categories` | same | |
 | `NOTE` | text | `note` | same | |

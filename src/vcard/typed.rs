@@ -18,6 +18,7 @@ use crate::birthday;
 pub const MAX_FIELD_BYTES: usize = 4096;
 pub const MAX_NOTE_BYTES: usize = 64 * 1024;
 pub const MAX_MULTI_VALUES: usize = 64;
+pub const MAX_MEMBERS: usize = 2000;
 pub const MAX_MEDIA_BYTES: usize = 192 * 1024;
 pub const MAX_EXTRA_PROPERTIES: usize = 128;
 /// Ends the text that stands in for embedded data, `<N base64 bytes omitted>`.
@@ -317,6 +318,8 @@ pub struct ContactView {
     pub gender: Option<Gender>,
     /// `KIND` (vCard 4.0) or `X-ADDRESSBOOKSERVER-KIND`.
     pub kind: Option<String>,
+    /// For a group: the `uid` of each contact in it.
+    pub members: Vec<String>,
     pub categories: Vec<String>,
     /// `LANG` values (vCard 4.0 only).
     pub languages: Vec<String>,
@@ -397,6 +400,12 @@ pub fn view(card: &VCard) -> ContactView {
         .or_else(|| card.text(apple::KIND))
         .map(|kind| kind.trim().to_ascii_lowercase())
         .filter(|kind| !kind.is_empty());
+    view.members = card
+        .find_all("MEMBER")
+        .chain(card.find_all(apple::MEMBER))
+        .map(|property| member_uid(&property.value).to_owned())
+        .filter(|uid| !uid.is_empty())
+        .collect();
     view.related = view_related(card);
     if let Some(photo) = card.find("PHOTO") {
         view.has_photo = true;
@@ -424,6 +433,8 @@ impl ContactView {
             "CATEGORIES",
             "LANG",
             "RELATED",
+            "MEMBER",
+            apple::MEMBER,
             apple::RELATED_NAMES,
             apple::ADR_COUNTRY,
             // The program that wrote the card.
@@ -464,6 +475,27 @@ impl ContactView {
                     .is_none_or(|group| labelled.contains(group))
         });
         self
+    }
+}
+
+/// The UID a `MEMBER` value refers to; other addresses stay as they are.
+fn member_uid(value: &str) -> &str {
+    const PREFIX: &str = "urn:uuid:";
+    let value = value.trim();
+    match value.get(..PREFIX.len()) {
+        Some(head) if head.eq_ignore_ascii_case(PREFIX) => &value[PREFIX.len()..],
+        _ => value,
+    }
+}
+
+/// The `MEMBER` value for a UID, as Apple writes it.
+pub fn member_value(uid: &str) -> String {
+    let uid = member_uid(uid);
+    let lower = uid.to_ascii_lowercase();
+    if lower.starts_with("urn:") || lower.starts_with("mailto:") {
+        uid.to_owned()
+    } else {
+        format!("urn:uuid:{uid}")
     }
 }
 
@@ -843,6 +875,10 @@ pub struct ContactPatch {
     /// `X-ADDRESSBOOKSERVER-KIND` in 3.0.
     #[serde(default)]
     pub kind: Patch<String>,
+    /// For a card with `kind` `group`: the `uid` of every contact in the group.
+    /// The list replaces the stored one, so send the present members as well.
+    #[serde(default)]
+    pub members: Patch<Vec<String>>,
     #[serde(default)]
     pub categories: Patch<Vec<String>>,
     /// Preferred languages (`LANG`), vCard 4.0 only.
@@ -881,7 +917,7 @@ pub fn managed_names(patch: &ContactPatch) -> Vec<(&'static str, Vec<&'static st
     {
         owned.push(("given_name/family_name", vec!["N"]));
     }
-    let simple: [(&'static str, bool, Vec<&'static str>); 16] = [
+    let simple: [(&'static str, bool, Vec<&'static str>); 17] = [
         ("nicknames", patch.nicknames.is_keep(), vec!["NICKNAME"]),
         ("emails", patch.emails.is_keep(), vec!["EMAIL"]),
         ("phones", patch.phones.is_keep(), vec!["TEL"]),
@@ -908,6 +944,11 @@ pub fn managed_names(patch: &ContactPatch) -> Vec<(&'static str, Vec<&'static st
         ),
         ("gender", patch.gender.is_keep(), vec!["GENDER"]),
         ("kind", patch.kind.is_keep(), vec!["KIND", apple::KIND]),
+        (
+            "members",
+            patch.members.is_keep(),
+            vec!["MEMBER", apple::MEMBER],
+        ),
         ("categories", patch.categories.is_keep(), vec!["CATEGORIES"]),
         ("languages", patch.languages.is_keep(), vec!["LANG"]),
     ];
@@ -947,6 +988,14 @@ pub fn validate(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
     }
     if let Patch::Set(note) = &patch.note {
         check_len("note", Some(note), MAX_NOTE_BYTES)?;
+    }
+    if let Patch::Set(members) = &patch.members {
+        if members.len() > MAX_MEMBERS {
+            return Err(VcardError::Invalid(format!(
+                "`contact.members` takes at most {MAX_MEMBERS} entries"
+            )));
+        }
+        members.iter().try_for_each(|uid| validate_uid(uid))?;
     }
     for (field, values) in [
         ("nicknames", &patch.nicknames),

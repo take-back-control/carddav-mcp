@@ -1283,7 +1283,7 @@ fn page_result(page: contact_page::PageOutput) -> ContactPageResult {
 /// The tool's view of one sync page.
 fn sync_result(output: contact_sync::SyncOutput) -> ContactSyncResult {
     ContactSyncResult {
-        contacts: output.contacts.into_iter().map(contact_summary).collect(),
+        contacts: output.contacts.into_iter().map(listed_contact).collect(),
         deleted: output.deleted,
         sync_token: output.sync_token,
         complete: output.complete,

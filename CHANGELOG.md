@@ -14,9 +14,12 @@ semantic versioning. Versions before 0.5.0 were not published here.
 - `update_contact` says when only the displayed name or only its parts were changed, so that the two now differ.
 - A person saved with a company but without `given_name` and `family_name` gets a warning: Apple devices show only the company.
 - An address takes `city` for `locality`, and lists no longer repeat `PRODID`.
+- `members` reads and sets who is in a group, by `uid`. Before, only the raw `X-ADDRESSBOOKSERVER-MEMBER` lines could be set.
+- `sync_contacts` lists in `properties` only what no other field shows, like `list_contacts`.
 
 ### Fixed
 
+- `create_contact` for an address book that does not exist says so. Before, it said that the contact exists already.
 - When the answer to a change or deletion gets lost, the error says that the change may have been made.
 - A contact that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
 - A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
