@@ -127,6 +127,12 @@ pub async fn create(
                     format!("{problem}. The new card was deleted again; nothing was created."),
                     Some(json!({ "served_version_check": "failed", "href": href })),
                 )),
+                Err(CardDavError::ChangeUnconfirmed) => Err(ErrorData::internal_error(
+                    format!(
+                        "{problem}. It is not known whether the new card was deleted again; if {href} still exists, delete it."
+                    ),
+                    Some(json!({ "href": href, "etag": written.etag })),
+                )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
                         "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself, or, on a shared address book without `write`, ask its owner to."
@@ -203,6 +209,12 @@ pub async fn update(
                         restored.etag.as_deref().unwrap_or("unknown")
                     ),
                     Some(json!({ "href": contact_href, "etag": restored.etag })),
+                )),
+                Err(CardDavError::ChangeUnconfirmed) => Err(ErrorData::internal_error(
+                    format!(
+                        "{problem}. It is not known whether the previous card was restored; read {contact_href} before you change it again."
+                    ),
+                    Some(json!({ "href": contact_href, "etag": written.etag })),
                 )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
