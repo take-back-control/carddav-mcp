@@ -135,7 +135,8 @@ pub async fn create(
                 )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
-                        "{problem}. The new card could NOT be deleted again ({error}); delete {href} yourself, or, on a shared address book without `write`, ask its owner to."
+                        "{problem}. The new card could NOT be deleted again ({}); delete {href} yourself, or, on a shared address book without `write`, ask its owner to.",
+                        cause(&error)
                     ),
                     Some(json!({ "href": href, "etag": written.etag })),
                 )),
@@ -227,7 +228,8 @@ pub async fn update(
                 )),
                 Err(error) => Err(ErrorData::internal_error(
                     format!(
-                        "{problem}. Restoring the previous card also failed ({error}); {contact_href} now holds the rejected write."
+                        "{problem}. Restoring the previous card also failed ({}); {contact_href} now holds the rejected write.",
+                        cause(&error)
                     ),
                     Some(json!({ "href": contact_href, "etag": written.etag })),
                 )),
@@ -336,6 +338,11 @@ async fn read_in_its_own_version(
 /// Fetch the card in `version` and check that this is what the server serves:
 /// that version, nothing foreign to it, the same UID. The error text is what
 /// the caller reads, so it says what was asked and what came back.
+/// Without the advice to try again: the card was written.
+fn cause(error: &CardDavError) -> String {
+    error.to_string().replace(crate::upstream::AGAIN, "")
+}
+
 async fn readback(
     client: &CardDavClient,
     token: &str,
@@ -346,7 +353,7 @@ async fn readback(
     let served = client
         .get_contact(token, href, Some(version))
         .await
-        .map_err(|error| format!("reading the written card back failed: {error}"))?;
+        .map_err(|error| format!("reading the written card back failed: {}", cause(&error)))?;
     let card = VCard::parse(&served.vcard).map_err(|error| {
         format!("the server serves a card this service cannot parse back: {error}")
     })?;

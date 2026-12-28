@@ -359,8 +359,11 @@ pub fn escape_text(value: &str) -> String {
         match character {
             '\\' => output.push_str("\\\\"),
             // RFC 6350 allows no control character but the tab.
-            other if other.is_control() && !matches!(other, '\t' | '\n') => {}
-            '\n' => output.push_str("\\n"),
+            other
+                if other.is_control()
+                    && !matches!(other, '\t' | '\n' | '\u{b}' | '\u{c}' | '\u{85}') => {}
+            // Word writes its soft line break as a vertical tab.
+            '\n' | '\u{b}' | '\u{c}' | '\u{85}' => output.push_str("\\n"),
             ';' => output.push_str("\\;"),
             ',' => output.push_str("\\,"),
             other => output.push(other),
@@ -401,7 +404,7 @@ mod tests {
 
     #[test]
     fn control_characters_are_not_written() {
-        assert_eq!(escape_text("a\u{7}b\tc\r\nd\u{7f}"), "ab\tc\\nd");
+        assert_eq!(escape_text("a\u{7}b\tc\r\nd\u{b}e\u{7f}"), "ab\tc\\nd\\ne");
     }
 
     #[test]
