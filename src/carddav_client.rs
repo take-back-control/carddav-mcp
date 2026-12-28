@@ -101,6 +101,8 @@ const RESOURCETYPE_BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// Whole cards per `REPORT`: a response with many photos exceeds the cap.
 const MULTIGET_CHUNK: usize = 10;
+/// Most bytes of one page of cards, as a multiple of the cap for one response.
+const MAX_PAGE_RESPONSES: u64 = 4;
 /// `REPORT`s of one call that run at the same time.
 const MULTIGET_CONCURRENCY: usize = 4;
 
@@ -182,7 +184,9 @@ pub enum CardDavError {
         "CardDAV write conflict: the contact changed since this etag was read. Read it again with get_contact and retry with the new etag"
     )]
     Conflict,
-    #[error("CardDAV response exceeds the configured size cap")]
+    #[error(
+        "CardDAV response exceeds the configured size cap; ask for fewer contacts at once if you can"
+    )]
     TooLarge,
     #[error("unsafe or invalid DAV href: {0}")]
     InvalidHref(String),
@@ -820,6 +824,10 @@ impl CardDavClient {
         let mut contacts = Vec::new();
         while let Some(answered) = answers.next().await {
             contacts.append(&mut answered?);
+            let bytes: usize = contacts.iter().map(|contact| contact.vcard.len()).sum();
+            if bytes as u64 > self.max_response_bytes.saturating_mul(MAX_PAGE_RESPONSES) {
+                return Err(CardDavError::TooLarge);
+            }
         }
         contacts.sort_by(|a, b| a.href.cmp(&b.href));
         contacts.dedup_by(|a, b| a.href == b.href);

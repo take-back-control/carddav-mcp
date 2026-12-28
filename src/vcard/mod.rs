@@ -438,6 +438,20 @@ impl VCard {
             })
     }
 
+    /// The first `name` property of every group, by the group's name in lower
+    /// case. For cards with many groups; [`Self::group_label`] looks up one.
+    pub fn grouped(&self, name: &str) -> BTreeMap<String, String> {
+        let mut found = BTreeMap::new();
+        for property in self.find_all(name) {
+            if let Some(group) = &property.group {
+                found
+                    .entry(group.to_ascii_lowercase())
+                    .or_insert_with(|| syntax::unescape_text(&property.value));
+            }
+        }
+        found
+    }
+
     /// A fresh `itemN` group name not used by any property.
     pub fn next_group(&self) -> String {
         let mut highest = 0u32;
@@ -610,6 +624,22 @@ mod tests {
         let nested = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Outer\r\nAGENT:\r\nBEGIN:VCARD\r\nFN:Inner\r\nEND:VCARD\r\nEND:VCARD\r\n";
         let card = VCard::parse(nested).unwrap();
         assert_eq!(syntax::unfold(&card.serialize()), syntax::unfold(nested));
+    }
+
+    /// Every entry looked through the whole card for its label: with 60,000 of
+    /// them that took minutes.
+    #[test]
+    fn a_card_with_many_groups_is_read_in_one_go() {
+        use std::fmt::Write;
+        let mut text = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:x\r\n".to_owned();
+        for n in 0..60_000 {
+            write!(text, "g{n}.TEL:1\r\nG{n}.X-ABLabel:L{n}\r\n").unwrap();
+        }
+        text.push_str("END:VCARD\r\n");
+        let started = std::time::Instant::now();
+        let view = typed::view(&VCard::parse(&text).unwrap()).without_repeats();
+        assert_eq!(view.phone_entries[59_999].label.as_deref(), Some("L59999"));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
     #[test]

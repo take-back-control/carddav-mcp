@@ -20,6 +20,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- **Security:** a contact with many thousands of labelled numbers no longer takes seconds to read, during which others wait, and tokens with a signature type that is not accepted no longer make the server ask the sign-in service.
 - `create_contact` for an address book that does not exist says so. Before, it said that the contact exists already.
 - When the answer to a change or deletion gets lost, the error says that the change may have been made.
 - A contact that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.

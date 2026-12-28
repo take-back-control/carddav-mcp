@@ -197,12 +197,6 @@ impl LogtoValidationClient {
             return Ok(None);
         };
 
-        let Some(decoding_key) = self.decoding_key_for(&kid).await? else {
-            // `kid` is caller-chosen text: never log it.
-            debug!("no JWKS key matched token kid; rejecting");
-            return Ok(None);
-        };
-
         // jsonwebtoken requires every entry in `validation.algorithms` to
         // share the key's family (mixing EC + RSA errors out), so we can't
         // hardcode a cross-family list. Use the token header's declared `alg`
@@ -223,6 +217,13 @@ impl LogtoValidationClient {
             debug!(alg = ?header.alg, "unsupported token signing algorithm; rejecting");
             return Ok(None);
         }
+
+        let Some(decoding_key) = self.decoding_key_for(&kid).await? else {
+            // `kid` is caller-chosen text: never log it.
+            debug!("no JWKS key matched token kid; rejecting");
+            return Ok(None);
+        };
+
         let mut validation = Validation::new(header.alg);
         let audiences: Vec<&str> = self.expected_audiences.iter().map(String::as_str).collect();
         validation.set_audience(&audiences);

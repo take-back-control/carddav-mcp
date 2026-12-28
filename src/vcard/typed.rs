@@ -6,7 +6,7 @@
 //! Each typed field maps to exactly one underlying property so a caller never
 //! needs raw lines, and the mapping is listed in [`managed_names`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
@@ -382,8 +382,10 @@ pub fn view(card: &VCard) -> ContactView {
     view.anniversary = card
         .find("ANNIVERSARY")
         .or_else(|| {
+            let labels = Labels::of(card);
             card.find_all(apple::DATE).find(|property| {
-                card.group_label(property.group.as_deref())
+                labels
+                    .get(property.group.as_deref())
                     .is_some_and(|label| label.eq_ignore_ascii_case("anniversary"))
             })
         })
@@ -462,7 +464,7 @@ impl ContactView {
             !EVERY.contains(&name)
         });
         // A label belongs to the property it is grouped with.
-        let labelled: Vec<String> = self
+        let labelled: BTreeSet<String> = self
             .properties
             .iter()
             .filter(|property| !property.name.eq_ignore_ascii_case(apple::LABEL))
@@ -505,7 +507,23 @@ pub fn member_value(uid: &str) -> String {
     }
 }
 
+/// The decoded `X-ABLabel` of every group of a card.
+struct Labels(BTreeMap<String, String>);
+
+impl Labels {
+    fn of(card: &VCard) -> Self {
+        Self(card.grouped(apple::LABEL))
+    }
+
+    fn get(&self, group: Option<&str>) -> Option<String> {
+        let label = self.0.get(&group?.to_ascii_lowercase())?;
+        Some(apple::decode_label(label).to_owned())
+    }
+}
+
 fn view_contact_points(card: &VCard, view: &mut ContactView) {
+    let labels = Labels::of(card);
+    let countries = card.grouped(apple::ADR_COUNTRY);
     view.email_entries = entries_of(card, "EMAIL");
     view.phone_entries = entries_of(card, "TEL");
     view.impp = entries_of(card, "IMPP");
@@ -525,16 +543,14 @@ fn view_contact_points(card: &VCard, view: &mut ContactView) {
         .map(|adr| {
             let components = decode_components(adr, ValueKind::Structured(7));
             let component = |index: usize| components.get(index).cloned().unwrap_or_default();
-            let country_code = adr.group.as_deref().and_then(|group| {
-                card.properties
-                    .iter()
-                    .find(|property| property.is(apple::ADR_COUNTRY) && property.in_group(group))
-                    .map(|property| syntax::unescape_text(&property.value))
-            });
+            let country_code = adr
+                .group
+                .as_deref()
+                .and_then(|group| countries.get(&group.to_ascii_lowercase()).cloned());
             Address {
                 types: types_of(adr),
                 preferred: is_preferred(adr),
-                label: card.group_label(adr.group.as_deref()),
+                label: labels.get(adr.group.as_deref()),
                 po_box: component(0),
                 extended: component(1),
                 street: component(2),
@@ -549,6 +565,7 @@ fn view_contact_points(card: &VCard, view: &mut ContactView) {
 }
 
 fn view_related(card: &VCard) -> Vec<Related> {
+    let labels = Labels::of(card);
     card.properties
         .iter()
         .filter_map(|property| {
@@ -564,11 +581,11 @@ fn view_related(card: &VCard) -> Vec<Related> {
                         syntax::unescape_text(&property.value)
                     },
                     types: types_of(property),
-                    label: card.group_label(property.group.as_deref()),
+                    label: labels.get(property.group.as_deref()),
                     uri: is_uri,
                 })
             } else if property.is(apple::RELATED_NAMES) {
-                let label = card.group_label(property.group.as_deref());
+                let label = labels.get(property.group.as_deref());
                 Some(Related {
                     value: syntax::unescape_text(&property.value),
                     types: label
@@ -675,6 +692,7 @@ pub fn entries_of(card: &VCard, name: &str) -> Vec<Entry> {
         "TEL" => (ValueKind::Text, None),
         _ => (ValueKind::Raw, None),
     };
+    let labels = Labels::of(card);
     card.find_all(name)
         .map(|property| {
             let value = match property.decode(kind) {
@@ -704,7 +722,7 @@ pub fn entries_of(card: &VCard, name: &str) -> Vec<Entry> {
                 value,
                 types: types_of(property),
                 preferred: is_preferred(property),
-                label: card.group_label(property.group.as_deref()),
+                label: labels.get(property.group.as_deref()),
             }
         })
         .collect()
