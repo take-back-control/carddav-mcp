@@ -1293,12 +1293,35 @@ fn sync_result(output: contact_sync::SyncOutput) -> ContactSyncResult {
     }
 }
 
+/// Characters of one text that a list of contacts shows: a hundred long
+/// notes made an answer of 6 MB.
+const LISTED_TEXT_CHARS: usize = 1000;
+
+/// Cuts a long text and says so, so that nobody writes the start back as the
+/// whole note.
+fn cut_text(text: &mut String) {
+    use std::fmt::Write as _;
+    if let Some((at, _)) = text.char_indices().nth(LISTED_TEXT_CHARS) {
+        let more = text[at..].chars().count();
+        text.truncate(at);
+        let _ = write!(text, "… [{more} more characters; get_contact has them]");
+    }
+}
+
 fn listed_contact(contact: DavContact) -> ContactSummary {
     let summary = contact_summary(contact);
-    ContactSummary {
+    let mut listed = ContactSummary {
         contact: summary.contact.without_repeats(),
         ..summary
+    };
+    listed.contact.note.iter_mut().for_each(cut_text);
+    listed.vcard.iter_mut().for_each(cut_text);
+    for property in &mut listed.contact.properties {
+        if let crate::vcard::PropertyValue::Text(text) = &mut property.value {
+            cut_text(text);
+        }
     }
+    listed
 }
 
 fn contact_summary(contact: DavContact) -> ContactSummary {
@@ -1654,6 +1677,23 @@ mod tests {
             Some("Boat")
         );
         assert_eq!(kept(&contact_summary(contact())).len(), 11);
+    }
+
+    #[test]
+    fn a_list_cuts_a_long_note_and_a_single_contact_does_not() {
+        let note = "ü".repeat(LISTED_TEXT_CHARS + 7);
+        let contact = || DavContact {
+            href: "/x.vcf".to_owned(),
+            etag: None,
+            vcard: format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nNOTE:{note}\r\nX-LOG:{note}\r\nEND:VCARD\r\n"
+            ),
+        };
+        let listed = listed_contact(contact()).contact;
+        let end = "ü… [7 more characters; get_contact has them]";
+        assert!(listed.note.unwrap().ends_with(end));
+        assert!(format!("{:?}", listed.properties).contains(end));
+        assert_eq!(contact_summary(contact()).contact.note, Some(note.clone()));
     }
 
     #[test]

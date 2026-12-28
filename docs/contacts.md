@@ -6,7 +6,8 @@ typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
 `properties` list holding the whole card with parameters. In `list_contacts`
 and `search_contacts` that list holds only the properties no typed field shows;
 details such as a chat service or a custom label may be missing, and
-`get_contact` returns the whole card. The bytes of an embedded photo, logo or
+`get_contact` returns the whole card. Lists also cut a text such as a note at
+1,000 characters and say how much is missing. The bytes of an embedded photo, logo or
 sound are left out and only their size is given. A card that cannot be parsed
 comes back as text in `vcard`, with `parse_error`.
 
