@@ -158,6 +158,13 @@ fn partial_address_data_element(properties: &[&str], version: Version) -> String
     element
 }
 
+/// The limit in a `max-resource-size` error. Stalwart sends it with 412, like
+/// an outdated etag.
+fn size_limit(body: &str) -> Option<u64> {
+    let (_, rest) = body.split_once("max-resource-size>")?;
+    rest.split_once('<')?.0.trim().parse().ok()
+}
+
 #[derive(Debug, Error)]
 pub enum CardDavError {
     #[error("not authenticated to Stalwart CardDAV (token expired or bearer rejected)")]
@@ -1130,6 +1137,15 @@ impl CardDavClient {
         }
 
         let body = read_limited(response, self.max_response_bytes).await?;
+        if status == StatusCode::PRECONDITION_FAILED
+            && let Some(limit) = size_limit(&String::from_utf8_lossy(&body))
+        {
+            return Err(CardDavError::InvalidData(format!(
+                "with this change the contact is larger than the {} KB the server allows, so \
+                 nothing was saved; a photo is usually the largest part",
+                limit / 1024
+            )));
+        }
         Ok(DavHttpResponse {
             status,
             body,
@@ -1694,6 +1710,26 @@ mod tests {
         assert_eq!(books.len(), 1);
         assert_eq!(books[0].href, "/dav/card/u/default/");
         assert_eq!(books[0].display_name, "Contacts");
+    }
+
+    #[tokio::test]
+    async fn a_contact_that_is_too_large_is_no_conflict() {
+        let server = MockServer::start().await;
+        let too_large = r#"<?xml version="1.0"?><D:error xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:carddav"><A:max-resource-size>524288</A:max-resource-size></D:error>"#;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(412).set_body_raw(too_large, "text/xml"))
+            .mount(&server)
+            .await;
+        let error = CardDavClient::new(&server.uri(), None, 1024 * 1024)
+            .unwrap()
+            .update_contact("t", "/dav/card/u/a.vcf", Some("\"1\""), "BEGIN:VCARD")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("512 KB") && !error.contains("etag"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- A contact that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
 - A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
 - A birthday or anniversary without a year is written as vCard 3.0 where the card allows it, so iPhones show it.
 
