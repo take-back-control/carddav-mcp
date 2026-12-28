@@ -43,11 +43,13 @@ More detail:
 ## Quick start
 
 ```sh
-docker run --rm -p 3000:3000 --env-file .env ghcr.io/take-back-control/carddav-mcp:latest
+docker run --rm --platform linux/amd64 -p 3000:3000 --env-file .env ghcr.io/take-back-control/carddav-mcp:latest
 ```
 
-Copy [`.env.example`](.env.example) to `.env` and fill it in first, or use
-[`compose.yaml`](compose.yaml). The image is `linux/amd64` only. Behind a
+First register the server with Logto and Stalwart, as described in the
+[setup guide](docs/logto-stalwart-setup.md), then copy [`.env.example`](.env.example) to
+`.env` and fill it in. [`compose.yaml`](compose.yaml) does the same with Docker
+Compose. The image is `linux/amd64` only. On an ARM machine, such as an Apple silicon Mac, Docker has to emulate it. Behind a
 reverse proxy, keep streaming responses unbuffered (Caddy:
 `flush_interval -1`).
 
@@ -118,7 +120,7 @@ A tool that is switched off is missing from the list and refused when called.
 To check your settings without starting the server:
 
 ```sh
-docker run --rm --env-file .env ghcr.io/take-back-control/carddav-mcp:latest --check-config
+docker run --rm --platform linux/amd64 --env-file .env ghcr.io/take-back-control/carddav-mcp:latest --check-config
 ```
 
 Public resource, IdP and DAV URLs must use HTTPS; plain HTTP is accepted only
@@ -156,7 +158,7 @@ restricted, non-root Kubernetes starting point.
 | | |
 |---|---|
 | MCP protocol | up to 2025-11-25, negotiated via `initialize`; 2026-07-28 and `server/discover`: no |
-| SDK | rmcp 3.9.0 |
+| SDK | rmcp 3 |
 | Rust | 1.93 |
 | Tested with | Logto (identity), Stalwart (CardDAV) |
 
