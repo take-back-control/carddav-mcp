@@ -423,13 +423,13 @@ fn apply_structured(
     Ok(())
 }
 
-/// Stalwart hands a 3.0 group on as 4.0 with Apple's names, and does not
-/// translate `MEMBER` back, so an iPhone would no longer see who is in it.
 fn is_apple_group(card: &VCard) -> bool {
     card.text(apple::KIND)
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("group"))
 }
 
+/// Stalwart hands a 3.0 group on as 4.0 with Apple's names, and does not
+/// translate `MEMBER` back, so an iPhone would no longer see who is in it.
 fn keep_apple_member(card: &VCard, members: &mut [Property]) {
     if card.find(apple::KIND).is_some() {
         for property in members {
