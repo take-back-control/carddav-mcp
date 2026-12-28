@@ -251,11 +251,7 @@ fn apply_attributes(
             replace(card, &["KIND", apple::KIND], Vec::new(), &mut ctx.touched);
         }
         // It is one already, under Apple's name, which iPhones need.
-        Patch::Set(kind)
-            if kind.trim().eq_ignore_ascii_case("group")
-                && card
-                    .text(apple::KIND)
-                    .is_some_and(|stored| stored.trim().eq_ignore_ascii_case("group")) => {}
+        Patch::Set(kind) if kind.trim().eq_ignore_ascii_case("group") && is_apple_group(card) => {}
         Patch::Set(kind) => {
             let kind = kind.trim().to_ascii_lowercase();
             if ctx.version == Version::V3 && kind != "group" {
@@ -387,6 +383,10 @@ fn apply_structured(
                 properties,
                 &mut ctx.touched,
             ),
+            "KIND"
+                if is_apple_group(card)
+                    && matches!(&properties[..], [kind] if kind.value.trim().eq_ignore_ascii_case("group")) =>
+                {}
             "KIND" => {
                 // The same rule as the typed field: a 3.0 card stores only
                 // `group`, and a write that would store nothing is refused.
@@ -425,6 +425,11 @@ fn apply_structured(
 
 /// Stalwart hands a 3.0 group on as 4.0 with Apple's names, and does not
 /// translate `MEMBER` back, so an iPhone would no longer see who is in it.
+fn is_apple_group(card: &VCard) -> bool {
+    card.text(apple::KIND)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("group"))
+}
+
 fn keep_apple_member(card: &VCard, members: &mut [Property]) {
     if card.find(apple::KIND).is_some() {
         for property in members {
