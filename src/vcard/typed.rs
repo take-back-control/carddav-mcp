@@ -328,6 +328,10 @@ pub struct ContactView {
     pub photo: Option<Media>,
     /// `REV` as stored.
     pub rev: Option<String>,
+    /// Present when a text of the card tries to give the assistant orders or to
+    /// look like something else.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspicious: bool,
     /// Every property of the card except `VERSION`, in stored order. In lists
     /// and in `sync_contacts` only those that no other field shows.
     pub properties: Vec<PropertyView>,
@@ -494,6 +498,10 @@ pub fn view(card: &VCard) -> ContactView {
         .iter()
         .map(|property| PropertyView::from_property(property, version))
         .collect();
+    let texts = view.texts_mut();
+    view.suspicious = texts
+        .iter()
+        .any(|text| crate::suspicious::is_suspicious(text));
     view
 }
 

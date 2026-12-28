@@ -5,6 +5,10 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ## [Unreleased]
 
+### Added
+
+- `suspicious` marks contacts whose text tries to give the assistant orders or to look like something else; the contacts view shows the mark.
+
 ### Changed
 
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.

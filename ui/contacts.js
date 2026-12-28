@@ -14,12 +14,12 @@ function details(c) {
   const rows = [["Email", lines(c.email_entries, c.emails)], ["Phone", lines(c.phone_entries, c.phones)], ["Work", [c.title, c.role, c.organization, ...(c.organization_units || [])].filter(Boolean).join(", ")],
     ["Address", (c.addresses || []).map(postal).filter(Boolean).join("\n\n")], ["Birthday", birthday(c.birthday)], ["Anniversary", birthday(c.anniversary)], ["Web", (c.urls || []).map((u) => u.value).join("\n")],
     ["Groups", (c.categories || []).join(", ")], ["Note", c.note], ["Problem", c.parse_error]].filter(([, value]) => value);
-  return h("dl", {}, rows.length ? rows.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]) : h("dd", {}, "No more details."));
+  return [c.suspicious && h("p", { class: "warn" }, "This contact contains text that tries to give an AI assistant orders or to look like something else."), h("dl", {}, rows.length ? rows.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]) : h("dd", {}, "No more details."))];
 }
 function person(c, key, sub) {
   const open = state.open === key, name = nameOf(c);
   return h("div", { class: "c" }, h("button", { "data-key": key, "aria-expanded": String(open), onclick: () => { state.open = open ? null : key; draw(key); } },
-    h("span", { class: "a", "aria-hidden": "true" }, initials(name)), h("span", { class: "n" }, h("strong", {}, name), sub && h("small", {}, sub))), open && details(c));
+    h("span", { class: "a", "aria-hidden": "true" }, initials(name)), h("span", { class: "n" }, h("strong", {}, name), c.suspicious && !open && h("span", { class: "warn small" }, "Suspicious text"), sub && h("small", {}, sub))), open && details(c));
 }
 function birthdays(list) {
   const d = state.data, missing = (d.unparseable_birthdays || 0) + (d.unparseable_cards || 0) + (d.unreadable_books || 0);
