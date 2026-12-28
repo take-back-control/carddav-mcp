@@ -225,7 +225,8 @@ pub struct Address {
     pub extended: String,
     #[serde(default)]
     pub street: String,
-    #[serde(default)]
+    /// The city.
+    #[serde(default, alias = "city")]
     pub locality: String,
     #[serde(default)]
     pub region: String,
@@ -425,6 +426,8 @@ impl ContactView {
             "RELATED",
             apple::RELATED_NAMES,
             apple::ADR_COUNTRY,
+            // The program that wrote the card.
+            "PRODID",
         ];
         let mut shown_once = vec![
             "UID", "FN", "N", "ORG", "TITLE", "ROLE", "NOTE", "REV", "PHOTO", "GENDER",
@@ -783,7 +786,9 @@ pub struct ContactPatch {
     /// Conversion refuses, rather than drops, properties the target cannot hold.
     #[serde(default)]
     pub version: Option<Version>,
-    /// Display name (`FN`). Required on create; cannot be cleared.
+    /// Display name (`FN`). Required on create; cannot be cleared. For a
+    /// person, send `given_name` and `family_name` as well: with a company on
+    /// the card, Apple devices otherwise show only the company.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub full_name: Option<String>,
     /// `N` given-name component. Other components of `N` are kept.

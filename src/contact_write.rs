@@ -379,16 +379,40 @@ async fn finish(
     if version == Version::V4 {
         warnings.extend(compatibility_warning(client, token, &href).await);
     }
+    let contact = typed::view(&card);
+    warnings.extend(shown_as_company(&contact));
     Ok(Written {
         href,
         etag: served.etag,
         uid,
         version,
-        contact: typed::view(&card),
+        contact,
         #[cfg(test)]
         vcard: served.vcard,
         warnings,
     })
+}
+
+/// Apple devices take the name from its parts, and without them show the company.
+fn shown_as_company(contact: &typed::ContactView) -> Option<String> {
+    let company = contact
+        .organization
+        .as_deref()
+        .filter(|name| !name.is_empty())?;
+    let full = contact.full_name.as_deref().unwrap_or_default();
+    let has_parts = contact.name.as_ref().is_some_and(|name| {
+        [&name.given, &name.additional, &name.family]
+            .iter()
+            .any(|part| !part.trim().is_empty())
+    });
+    let is_company = |kind: &str| kind.eq_ignore_ascii_case("org");
+    if has_parts || full == company || contact.kind.as_deref().is_some_and(is_company) {
+        return None;
+    }
+    Some(format!(
+        "Apple devices show this card as \"{company}\", without \"{full}\"; if it is a person, \
+         send `given_name` and `family_name`"
+    ))
 }
 
 /// iPhones show such a date only in the form that is written into a 3.0 card.
@@ -1266,6 +1290,30 @@ mod tests {
         ] {
             assert!(card.contains(&format!("\r\n{line}\r\n")), "{card}");
         }
+    }
+
+    #[test]
+    fn a_person_without_name_parts_is_hidden_behind_the_company() {
+        for (lines, hidden) in [
+            ("FN:Priya Raman\r\nN:;;;;\r\nORG:Raman Dental", true),
+            (
+                "FN:Priya Raman\r\nN:Raman;Priya;;;\r\nORG:Raman Dental",
+                false,
+            ),
+            ("FN:Priya Raman\r\nN:;;;;", false),
+            ("FN:Raman Dental\r\nN:;;;;\r\nORG:Raman Dental", false),
+        ] {
+            let card = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\n{lines}\r\nEND:VCARD\r\n");
+            let view = typed::view(&VCard::parse(&card).unwrap());
+            assert_eq!(shown_as_company(&view).is_some(), hidden, "{lines}");
+        }
+    }
+
+    #[test]
+    fn an_address_takes_city_for_locality() {
+        let change = patch(r#"{"addresses": [{"street": "1 Way", "city": "Singapore"}]}"#);
+        let text = format!("{change:?}");
+        assert!(text.contains(r#"locality: "Singapore""#), "{text}");
     }
 
     #[test]

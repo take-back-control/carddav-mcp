@@ -12,6 +12,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 - `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
 - A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.
 - `update_contact` says when only the displayed name or only its parts were changed, so that the two now differ.
+- A person saved with a company but without `given_name` and `family_name` gets a warning: Apple devices show only the company.
+- An address takes `city` for `locality`, and lists no longer repeat `PRODID`.
 
 ### Fixed
 
