@@ -187,6 +187,15 @@ pub async fn update(
                 plan.version,
             )
             .await?;
+            // Only a change that brings it about is worth a word.
+            let known = VCard::parse(&existing.vcard)
+                .ok()
+                .and_then(|card| shown_as_company(&card));
+            if known.is_some() {
+                written
+                    .warnings
+                    .retain(|warning| Some(warning) != known.as_ref());
+            }
             written
                 .warnings
                 .extend(name_differs(&existing.vcard, &written.contact));
@@ -380,7 +389,7 @@ async fn finish(
         warnings.extend(compatibility_warning(client, token, &href).await);
     }
     let contact = typed::view(&card);
-    warnings.extend(shown_as_company(&contact));
+    warnings.extend(shown_as_company(&card));
     Ok(Written {
         href,
         etag: served.etag,
@@ -394,7 +403,12 @@ async fn finish(
 }
 
 /// Apple devices take the name from its parts, and without them show the company.
-fn shown_as_company(contact: &typed::ContactView) -> Option<String> {
+fn shown_as_company(card: &VCard) -> Option<String> {
+    // Marked as a company on such a device.
+    let marked = card
+        .text("X-ABSHOWAS")
+        .is_some_and(|show| show.trim().eq_ignore_ascii_case("company"));
+    let contact = typed::view(card);
     let company = contact
         .organization
         .as_deref()
@@ -405,8 +419,9 @@ fn shown_as_company(contact: &typed::ContactView) -> Option<String> {
             .iter()
             .any(|part| !part.trim().is_empty())
     });
-    let is_company = |kind: &str| kind.eq_ignore_ascii_case("org");
-    if has_parts || full == company || contact.kind.as_deref().is_some_and(is_company) {
+    let is_person = |kind: &str| kind.is_empty() || kind.eq_ignore_ascii_case("individual");
+    let same = full.trim().to_lowercase() == company.trim().to_lowercase();
+    if marked || has_parts || same || !contact.kind.as_deref().is_none_or(is_person) {
         return None;
     }
     Some(format!(
@@ -1302,10 +1317,15 @@ mod tests {
             ),
             ("FN:Priya Raman\r\nN:;;;;", false),
             ("FN:Raman Dental\r\nN:;;;;\r\nORG:Raman Dental", false),
+            ("FN:raman dental \r\nN:;;;;\r\nORG:Raman Dental", false),
+            (
+                "FN:Raman Dental\r\nN:;;;;\r\nORG:Raman Dental Ltd\r\nX-ABShowAs:COMPANY",
+                false,
+            ),
         ] {
             let card = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\n{lines}\r\nEND:VCARD\r\n");
-            let view = typed::view(&VCard::parse(&card).unwrap());
-            assert_eq!(shown_as_company(&view).is_some(), hidden, "{lines}");
+            let card = VCard::parse(&card).unwrap();
+            assert_eq!(shown_as_company(&card).is_some(), hidden, "{lines}");
         }
     }
 
