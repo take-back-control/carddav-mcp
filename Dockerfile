@@ -38,6 +38,9 @@ LABEL org.opencontainers.image.title="carddav-mcp" \
 WORKDIR /app
 COPY --from=builder /build/target/release/carddav-mcp /app/carddav-mcp
 
+# With a memory pool per thread, glibc keeps several times what a large answer needed.
+ENV MALLOC_ARENA_MAX=1
+
 USER nonroot:nonroot
 
 EXPOSE 3000
