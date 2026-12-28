@@ -1126,7 +1126,7 @@ impl CardDavClient {
         token: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<DavHttpResponse, CardDavError> {
-        let response = request.bearer_auth(token).send().await?;
+        let response = upstream::send(request.bearer_auth(token)).await?;
         let status = response.status();
         let etag = response
             .headers()
