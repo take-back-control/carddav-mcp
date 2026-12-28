@@ -8,6 +8,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Changed
 
 - Errors say what is wrong with the contacts server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
+- Screen readers read the entries of the birthday view as text. Before, each was announced as a button that cannot be used.
 - The start page and the README name the current menus of Claude and ChatGPT.
 - `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
 - A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.

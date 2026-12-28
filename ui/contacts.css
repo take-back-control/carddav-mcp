@@ -1,5 +1,5 @@
 .c{border-top:1px solid var(--line)}
-.c>button{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:0 12px;align-items:center;width:100%;padding:9px 6px;border-radius:8px}.c>button:hover{background:var(--bg2)}
+.c>button,.row{display:grid;grid-template-columns:40px minmax(0,1fr) auto;gap:0 12px;align-items:center;width:100%;padding:9px 6px;border-radius:8px}.c>button:hover{background:var(--bg2)}
 .a{width:40px;height:40px;border-radius:50%;display:grid;place-items:center;font-weight:600;background:var(--tint);color:var(--accent);font-size:15px}
 .c strong{display:block;font-weight:550}.c small{display:block;font-size:13px;color:var(--fg2)}.c .n{min-width:0;overflow-wrap:anywhere}
 .c .r{color:var(--fg2);text-align:right;font-variant-numeric:tabular-nums}.soon .r{color:var(--accent);font-weight:600}

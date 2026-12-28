@@ -25,7 +25,7 @@ function birthdays(list) {
   const d = state.data, missing = (d.unparseable_birthdays || 0) + (d.unparseable_cards || 0) + (d.unreadable_books || 0);
   const day = (d) => (d === 0 ? "Today" : d === 1 ? "Tomorrow" : `in ${d} days`);
   return [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Birthdays"), h("span", { class: "muted" }, d.days === 1 ? "Next day" : `Next ${d.days} days`))),
-    list.length ? list.map((b) => h("div", { class: "c" + (b.days_until < 2 ? " soon" : "") }, h("button", { disabled: true, style: { cursor: "default" } }, h("span", { class: "a", "aria-hidden": "true" }, initials(b.full_name || "?")),
+    list.length ? list.map((b) => h("div", { class: "c" + (b.days_until < 2 ? " soon" : "") }, h("div", { class: "row" }, h("span", { class: "a", "aria-hidden": "true" }, initials(b.full_name || "?")),
       h("span", { class: "n" }, h("strong", {}, b.full_name || "No name"), h("small", {}, birthday("--" + b.month_day) + (b.turning ? `, turns ${b.turning}` : ""))), h("span", { class: "r" }, day(b.days_until)))))
       : h("p", { class: "note" }, "No birthdays in this period."),
     missing ? h("p", { class: "muted" }, "Some contacts could not be read, so birthdays may be missing.") : ""];
