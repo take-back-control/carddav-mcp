@@ -358,7 +358,8 @@ pub fn escape_text(value: &str) -> String {
     for character in value.chars() {
         match character {
             '\\' => output.push_str("\\\\"),
-            '\r' => {}
+            // RFC 6350 allows no control character but the tab.
+            other if other.is_control() && !matches!(other, '\t' | '\n') => {}
             '\n' => output.push_str("\\n"),
             ';' => output.push_str("\\;"),
             ',' => output.push_str("\\,"),
@@ -397,6 +398,11 @@ fn snippet(line: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_are_not_written() {
+        assert_eq!(escape_text("a\u{7}b\tc\r\nd\u{7f}"), "ab\tc\\nd");
+    }
 
     #[test]
     fn unfolds_crlf_and_lf_and_tabs() {

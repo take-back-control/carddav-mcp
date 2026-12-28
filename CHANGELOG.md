@@ -23,6 +23,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- Invisible control characters in a contact are left out; the contact format forbids them.
 - Several calls at the same time no longer fail with "HTTP 400". The contacts server takes only a few requests per person at once; the others now wait and are repeated.
 - **Security:** a contact with many thousands of labelled numbers no longer takes seconds to read, during which others wait, and tokens with a signature type that is not accepted no longer make the server ask the sign-in service.
 - `create_contact` for an address book that does not exist says so. Before, it said that the contact exists already.
