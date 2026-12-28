@@ -28,6 +28,7 @@ use std::fmt::Write as _;
 
 use crate::birthday_scan::SCAN_VERSION;
 use crate::contact_search::{Query, SEARCH_PROPERTIES};
+use crate::upstream;
 use crate::vcard::Version;
 
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
@@ -187,10 +188,19 @@ pub enum CardDavError {
     InvalidHref(String),
     #[error("invalid CardDAV data: {0}")]
     InvalidData(String),
-    #[error("CardDAV transport error: {0}")]
+    #[error("{}", upstream::transport(.0))]
     Http(#[from] reqwest::Error),
-    #[error("CardDAV endpoint returned non-success status {status}")]
+    #[error("{}", upstream::status(*status))]
     Upstream { status: u16 },
+    #[error(
+        "the contacts server answered with a web page instead of data. It may be in maintenance, or `CARDDAV_MCP_STALWART_DAV_BASE_URL` is not its address"
+    )]
+    WebPage,
+    #[error(
+        "the contacts server did not confirm the change, so it may have been made. Read the \
+         contact with get_contact before you repeat it"
+    )]
+    ChangeUnconfirmed,
     #[error("invalid CardDAV XML: {0}")]
     Xml(String),
 }
@@ -999,12 +1009,16 @@ impl CardDavClient {
                     .header(IF_NONE_MATCH, "*")
                     .body(vcard.to_owned()),
             )
-            .await?;
+            .await
+            .map_err(unconfirmed)?;
         match response.status {
             StatusCode::CREATED | StatusCode::NO_CONTENT | StatusCode::OK => Ok(DavWriteResult {
                 href: response.location.unwrap_or(href),
                 etag: response.etag,
             }),
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+                Err(CardDavError::ChangeUnconfirmed)
+            }
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(CardDavError::Conflict),
             status => Err(CardDavError::Upstream {
                 status: status.as_u16(),
@@ -1026,8 +1040,11 @@ impl CardDavClient {
             .header(CONTENT_TYPE, "text/vcard; charset=utf-8")
             .body(vcard.to_owned());
         request = request.header(IF_MATCH, etag.unwrap_or("*"));
-        let response = self.send(token, request).await?;
+        let response = self.send(token, request).await.map_err(unconfirmed)?;
         match response.status {
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+                Err(CardDavError::ChangeUnconfirmed)
+            }
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => Ok(DavWriteResult {
                 href: response.location.unwrap_or_else(|| contact_href.to_owned()),
                 etag: response.etag,
@@ -1048,8 +1065,11 @@ impl CardDavClient {
     ) -> Result<(), CardDavError> {
         let url = self.resolve_href(contact_href)?;
         let request = self.http.delete(url).header(IF_MATCH, etag.unwrap_or("*"));
-        let response = self.send(token, request).await?;
+        let response = self.send(token, request).await.map_err(unconfirmed)?;
         match response.status {
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+                Err(CardDavError::ChangeUnconfirmed)
+            }
             StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
             StatusCode::NOT_FOUND => Err(CardDavError::NotFound),
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(CardDavError::Conflict),
@@ -1124,6 +1144,9 @@ impl CardDavClient {
             warn!(status = status.as_u16(), "Stalwart CardDAV rejected bearer");
             self.evict(token);
             return Err(CardDavError::Unauthorized);
+        }
+        if status.is_success() && upstream::is_web_page(response.headers()) {
+            return Err(CardDavError::WebPage);
         }
         if status == StatusCode::FORBIDDEN {
             let body = read_prefix(response, ERROR_SNIPPET_BYTES).await;
@@ -1213,6 +1236,14 @@ pub fn not_an_addressbook(href: &str) -> String {
     format!(
         "{href} is not an address book this account can read; take hrefs from list_address_books"
     )
+}
+
+/// A change whose answer got lost may have been made.
+fn unconfirmed(error: CardDavError) -> CardDavError {
+    match error {
+        CardDavError::Http(error) if !error.is_connect() => CardDavError::ChangeUnconfirmed,
+        error => error,
+    }
 }
 
 fn ensure_multistatus(status: StatusCode) -> Result<(), CardDavError> {

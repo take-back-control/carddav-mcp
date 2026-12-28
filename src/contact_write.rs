@@ -101,9 +101,9 @@ pub async fn create(
         .create_contact(token, addressbook_href, &uid, &vcard)
         .await
         .map_err(|error| match error {
-            CardDavError::Http(error) => ErrorData::internal_error(
+            CardDavError::ChangeUnconfirmed => ErrorData::internal_error(
                 format!(
-                    "no answer from the server ({error}); the contact may have been created. To retry without a duplicate, repeat the call with `contact.uid` set to `{uid}`: a conflict then means it exists."
+                    "the contacts server did not confirm the new contact, so it may exist. To retry without a duplicate, repeat the call with `contact.uid` set to `{uid}`: a conflict then means it exists."
                 ),
                 None,
             ),

@@ -32,6 +32,7 @@ mod start_page;
 mod telemetry;
 mod token_introspect;
 mod tool_access;
+mod upstream;
 mod vcard;
 mod views;
 
