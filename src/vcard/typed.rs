@@ -318,7 +318,7 @@ pub struct ContactView {
     pub gender: Option<Gender>,
     /// `KIND` (vCard 4.0) or `X-ADDRESSBOOKSERVER-KIND`.
     pub kind: Option<String>,
-    /// For a group: the `uid` of each contact in it.
+    /// For a group: the `uid` of each contact in it, without `urn:uuid:`.
     pub members: Vec<String>,
     pub categories: Vec<String>,
     /// `LANG` values (vCard 4.0 only).
@@ -328,7 +328,8 @@ pub struct ContactView {
     pub photo: Option<Media>,
     /// `REV` as stored.
     pub rev: Option<String>,
-    /// Every property of the card except `VERSION`, in stored order.
+    /// Every property of the card except `VERSION`, in stored order. In lists
+    /// and in `sync_contacts` only those that no other field shows.
     pub properties: Vec<PropertyView>,
 }
 
@@ -479,7 +480,7 @@ impl ContactView {
 }
 
 /// The UID a `MEMBER` value refers to; other addresses stay as they are.
-fn member_uid(value: &str) -> &str {
+pub fn member_uid(value: &str) -> &str {
     const PREFIX: &str = "urn:uuid:";
     let value = value.trim();
     match value.get(..PREFIX.len()) {
@@ -491,8 +492,13 @@ fn member_uid(value: &str) -> &str {
 /// The `MEMBER` value for a UID, as Apple writes it.
 pub fn member_value(uid: &str) -> String {
     let uid = member_uid(uid);
-    let lower = uid.to_ascii_lowercase();
-    if lower.starts_with("urn:") || lower.starts_with("mailto:") {
+    let is_uri = uid.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    });
+    if is_uri {
         uid.to_owned()
     } else {
         format!("urn:uuid:{uid}")

@@ -354,7 +354,7 @@ pub struct SearchContactsParams {
 pub struct ContactSummary {
     pub href: String,
     pub etag: Option<String>,
-    /// Typed fields plus every property, lossless, under `properties`.
+    /// Typed fields; `properties` holds only what no typed field shows.
     #[serde(flatten)]
     pub contact: ContactView,
     /// Set when the stored card is not a vCard this server can parse; the
@@ -1026,7 +1026,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with bodies and ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
+        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
         annotations(
             title = "Sync contacts",
             read_only_hint = true,

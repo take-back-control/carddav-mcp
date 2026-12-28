@@ -250,6 +250,12 @@ fn apply_attributes(
         Patch::Set(kind) if kind.trim().is_empty() => {
             replace(card, &["KIND", apple::KIND], Vec::new(), &mut ctx.touched);
         }
+        // It is one already, under Apple's name, which iPhones need.
+        Patch::Set(kind)
+            if kind.trim().eq_ignore_ascii_case("group")
+                && card
+                    .text(apple::KIND)
+                    .is_some_and(|stored| stored.trim().eq_ignore_ascii_case("group")) => {}
         Patch::Set(kind) => {
             let kind = kind.trim().to_ascii_lowercase();
             if ctx.version == Version::V3 && kind != "group" {
@@ -442,14 +448,27 @@ fn apply_members(
                 .to_owned(),
         ));
     }
-    let mut seen = std::collections::HashSet::new();
-    let properties = members
-        .iter()
-        .map(|uid| typed::member_value(uid))
-        .filter(|value| seen.insert(value.clone()))
-        .map(|value| Property::new("MEMBER", value))
+    let stored: Vec<&Property> = card
+        .find_all("MEMBER")
+        .chain(card.find_all(apple::MEMBER))
         .collect();
-    let mut properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut properties = Vec::new();
+    for uid in members.iter().map(|uid| typed::member_uid(uid)) {
+        if !seen.insert(uid) {
+            continue;
+        }
+        // One that stays is kept as it is written.
+        if let Some(kept) = stored
+            .iter()
+            .find(|property| typed::member_uid(&property.value) == uid)
+        {
+            properties.push((*kept).clone());
+        } else {
+            let new = vec![Property::new("MEMBER", typed::member_value(uid))];
+            properties.extend(convert_new(new, ctx.version, &mut ctx.groups)?);
+        }
+    }
     keep_apple_member(card, &mut properties);
     replace(
         card,
@@ -971,6 +990,26 @@ mod tests {
         assert!(typed::view(&card).without_repeats().properties.is_empty());
         apply(&mut card, &members(&[]), now()).unwrap();
         assert!(typed::view(&card).members.is_empty());
+
+        let both = ContactPatch {
+            kind: Patch::Set("group".to_owned()),
+            ..members(&["c"])
+        };
+        apply(&mut card, &both, now()).unwrap();
+        assert_eq!(card.text(apple::KIND).as_deref(), Some("group"));
+        assert_eq!(card.find_all(apple::MEMBER).count(), 1);
+
+        let mut card = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:g\r\nFN:Altos\r\nKIND:group\r\n\
+             MEMBER;PREF=1:xmpp:bob@kanjo.sg\r\nEND:VCARD\r\n",
+        )
+        .unwrap();
+        let uids = ["xmpp:bob@kanjo.sg", "tel:+6581234567", "a"];
+        apply(&mut card, &members(&uids), now()).unwrap();
+        assert_eq!(typed::view(&card).members, uids);
+        let text = card.serialize();
+        assert!(text.contains("MEMBER;PREF=1:xmpp:bob@kanjo.sg"), "{text}");
+        assert!(text.contains("MEMBER:urn:uuid:a"), "{text}");
 
         let person = ContactPatch {
             full_name: Some("Jo".to_owned()),
