@@ -26,10 +26,10 @@ use rand::RngCore as _;
 use rmcp::ErrorData;
 use serde_json::json;
 
-use crate::audit;
 use crate::carddav_client::{CardDavClient, CardDavError, DavContact};
-use crate::vcard::typed::{self, ContactPatch, ContactView};
+use crate::vcard::typed::{self, ContactPatch, ContactView, Patch};
 use crate::vcard::{VCard, VcardError, Version, convert, patch as vcard_patch};
+use crate::{audit, birthday};
 
 /// Cap on a card this service creates, and on how much an update may grow a
 /// stored card. A stored card larger than this (a photo) is still updatable:
@@ -154,8 +154,15 @@ pub async fn update(
     // asks for: a requested version is then reached by this service's own
     // conversion (Apple spellings become RFC 6350 properties and back), not
     // by the server's rendering of one version's data under another's label.
-    let existing = read_in_its_own_version(client, token, contact_href).await?;
-    let plan = plan_update(&existing.vcard, patch, now)?;
+    let preferred = sets_a_date_without_year(patch).then_some(Version::V3);
+    let mut existing = read_in_its_own_version(client, token, contact_href, preferred).await?;
+    let mut plan = plan_update(&existing.vcard, patch, now);
+    if plan.is_err() && preferred.is_some() {
+        // Another field of the call may need 4.0.
+        existing = read_in_its_own_version(client, token, contact_href, None).await?;
+        plan = plan_update(&existing.vcard, patch, now);
+    }
+    let plan = plan?;
     let etag = etag.or(existing.etag.as_deref());
     let written = client
         .update_contact(token, contact_href, etag, &plan.vcard)
@@ -175,7 +182,7 @@ pub async fn update(
             .await?;
             written
                 .warnings
-                .extend(name_differs(patch, &written.contact));
+                .extend(name_differs(&existing.vcard, &written.contact));
             Ok(written)
         }
         Err(problem) => {
@@ -261,13 +268,14 @@ pub fn plan_update(
 
 /// Read a card in the version its data is in: the rendering with nothing
 /// foreign in it, which `normalize` leaves alone, so that an edit changes only
-/// what it names. The server's default rendering is asked for first. When both
-/// are clean, the 3.0 one is used, as Apple's apps read only that. A card foreign in both renderings is
+/// what it names. The server's default rendering is asked for first, and the
+/// other one only when that is not clean, or when it is not `preferred`. A card foreign in both renderings is
 /// worked in the default one, where `normalize` converts or refuses by name.
 async fn read_in_its_own_version(
     client: &CardDavClient,
     token: &str,
     contact_href: &str,
+    preferred: Option<Version>,
 ) -> Result<DavContact, ErrorData> {
     let default_rendering = client
         .get_contact(token, contact_href, None)
@@ -276,7 +284,8 @@ async fn read_in_its_own_version(
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
         return Ok(default_rendering);
     };
-    if card.version == Version::V3 && convert::foreign(&card).is_empty() {
+    if preferred.is_none_or(|version| version == card.version) && convert::foreign(&card).is_empty()
+    {
         return Ok(default_rendering);
     }
     let other = match card.version {
@@ -363,27 +372,52 @@ async fn finish(
     })
 }
 
-/// Says that only one of the displayed name and its parts was changed.
-fn name_differs(patch: &ContactPatch, contact: &typed::ContactView) -> Option<String> {
-    let full = contact.full_name.as_deref().unwrap_or_default();
-    let parts = !patch.family_name.is_keep() || !patch.given_name.is_keep();
-    if parts == patch.full_name.is_some() {
-        return None;
-    }
-    let missing = [&contact.given_name, &contact.family_name]
+/// iPhones show such a date only in the form that is written into a 3.0 card.
+fn sets_a_date_without_year(patch: &ContactPatch) -> bool {
+    [&patch.birthday, &patch.anniversary]
         .into_iter()
-        .flatten()
-        .any(|part| !full.contains(part.as_str()));
-    missing.then(|| {
-        if parts {
-            format!(
-                "the displayed name is still \"{full}\"; to change it as well, send `full_name`"
-            )
-        } else {
-            "`given_name` and `family_name` still hold the old name; to change them as well, send \
-             them too"
-                .to_owned()
-        }
+        .any(|date| {
+            matches!(date, Patch::Set(text)
+                if birthday::parse_input(text).is_ok_and(|date| date.year.is_none()))
+        })
+}
+
+/// Says that the displayed name or its parts still hold a word that the change
+/// removed from the other.
+fn name_differs(before: &str, after: &typed::ContactView) -> Option<String> {
+    let before = typed::view(&VCard::parse(before).ok()?);
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let parts = |view: &typed::ContactView| {
+        view.name.as_ref().map_or_else(String::new, |name| {
+            [&name.given, &name.additional, &name.family]
+                .map(String::as_str)
+                .join(" ")
+        })
+    };
+    let full = |view: &typed::ContactView| view.full_name.clone().unwrap_or_default();
+    let left_over = |old: &str, new: &str, other: &str| {
+        let (new, other) = (words(new), words(other));
+        words(old)
+            .iter()
+            .any(|word| !new.contains(word) && other.contains(word))
+    };
+    let (new_full, new_parts) = (full(after), parts(after));
+    if left_over(&parts(&before), &new_parts, &new_full) {
+        return Some(format!(
+            "the displayed name is still \"{new_full}\"; to change it as well, send `full_name`"
+        ));
+    }
+    left_over(&full(&before), &new_full, &new_parts).then(|| {
+        let name = new_parts.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!(
+            "`given_name` and `family_name` were not changed to match and still say \"{name}\"; \
+             to change them as well, send them too"
+        )
     })
 }
 
@@ -1039,7 +1073,7 @@ mod tests {
     }
 
     /// `(default version, card)`: an edit of the note leaves every other line of
-    /// both renderings as it was, and costs one read when the first is clean 3.0.
+    /// both renderings as it was, and costs one read when the first is clean.
     #[tokio::test]
     async fn an_edit_changes_nothing_else_in_either_rendering() {
         const FOUR: &str = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:four\r\nFN:Fixture Four\r\nN:Four;Fixture;;;\r\nGENDER:F\r\nLANG;PREF=1:en\r\nEMAIL;TYPE=work;PREF=1:a@example.test\r\nEMAIL;PREF=50:b@example.test\r\nBDAY:--0415\r\nANNIVERSARY:20100601\r\nX-FIXTURE;X-PARAM=1:keep me\r\nEND:VCARD\r\n";
@@ -1089,8 +1123,7 @@ mod tests {
                         .take_while(|(method, _)| method == "GET")
                         .count()
                 });
-                let first_is_final = default == Version::V3 && version == Version::V3;
-                assert_eq!(reads, if first_is_final { 1 } else { 2 }, "{card}");
+                assert_eq!(reads, if default == version { 1 } else { 2 }, "{card}");
             }
         }
     }
@@ -1174,12 +1207,19 @@ mod tests {
                 r#"{"family_name": "Bianchi"}"#,
                 Some("still \"Marco Rossi\""),
             ),
+            (r#"{"full_name": "Marco Bianchi"}"#, None),
             (
                 r#"{"full_name": "Marco Verdi"}"#,
-                Some("`family_name` still"),
+                Some("still say \"Marco Bianchi\""),
             ),
             (
                 r#"{"full_name": "Marco Neri", "family_name": "Neri"}"#,
+                None,
+            ),
+            (r#"{"given_name": "Marc"}"#, Some("still \"Marco Neri\"")),
+            (r#"{"given_name": "MARCO"}"#, None),
+            (
+                r#"{"given_name": "Marco", "additional_names": "Luigi"}"#,
                 None,
             ),
         ] {
@@ -1197,6 +1237,30 @@ mod tests {
             "NOTE:two",
         ] {
             assert!(card.contains(&format!("\r\n{line}\r\n")), "{card}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_date_without_year_is_written_as_three_unless_the_call_needs_four() {
+        for (change, three) in [
+            (r#"{"birthday": "--04-15"}"#, true),
+            (r#"{"birthday": "--04-15", "gender": {"sex": "F"}}"#, false),
+            (r#"{"gender": {"sex": "F"}}"#, false),
+            (r#"{"birthday": "1990-04-15"}"#, false),
+        ] {
+            let fake = FakeStalwart::start(Version::V4, true).await;
+            let client = fake.client();
+            let href = format!("{BOOK}date.vcf");
+            fake.with(|state| {
+                state.seed(
+                    &href,
+                    "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:date\r\nFN:Marco Rossi\r\nEND:VCARD\r\n",
+                );
+            });
+            let written = update(&client, TOKEN, &href, None, &patch(change), now())
+                .await
+                .unwrap();
+            assert_eq!(written.version == Version::V3, three, "{change}");
         }
     }
 

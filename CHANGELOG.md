@@ -13,7 +13,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Fixed
 
 - A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
-- A change to a card that fits both versions is written as vCard 3.0, so iPhones show a birthday without a year.
+- A birthday or anniversary without a year is written as vCard 3.0 where the card allows it, so iPhones show it.
 
 ## [0.8.0] - 2026-12-28
 

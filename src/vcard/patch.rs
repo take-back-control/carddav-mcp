@@ -683,14 +683,28 @@ fn set_text(card: &mut VCard, name: &str, value: &Patch<String>, touched: &mut V
         Patch::Set(text) if text.trim().is_empty() => replace(card, &[name], Vec::new(), touched),
         // A second title or note is not shown, so it must not be lost either.
         Patch::Set(text) => {
-            let text = syntax::escape_text(text.trim());
-            match card
-                .properties
-                .iter_mut()
-                .find(|property| property.is(name))
-            {
-                Some(first) => first.set_components(&[text]),
-                None => insert_before_end(card, vec![Property::new(name, text)]),
+            let mut new = Property::new(name, syntax::escape_text(text.trim()));
+            let Some(at) = card.properties.iter().position(|own| own.is(name)) else {
+                insert_before_end(card, vec![new]);
+                return;
+            };
+            // Language, author and date described the old text.
+            let old = &card.properties[at];
+            new.group.clone_from(&old.group);
+            new.params.clone_from(&old.params);
+            new.params
+                .retain(|param| param.is("TYPE") || param.is("PREF"));
+            let translated = old.param("ALTID").map(|id| (id.clone(), old.group.clone()));
+            card.properties[at] = new;
+            if let Some((id, own_group)) = translated {
+                let id: Vec<&str> = id.texts().collect();
+                card.properties.retain(|other| {
+                    let is_translation = other.is(name) && other.param_values("ALTID") == id;
+                    if is_translation && other.group != own_group {
+                        touched.extend(other.group.as_deref().map(str::to_ascii_lowercase));
+                    }
+                    !is_translation
+                });
             }
         }
     }
@@ -1679,5 +1693,32 @@ mod tests {
         let mut three = apple();
         apply(&mut three, &patch, now()).unwrap();
         assert_eq!(three.find("TEL").unwrap().value, "+1-418-656-9254 ext. 102");
+    }
+
+    #[test]
+    fn a_new_text_drops_what_described_the_old_one() {
+        let mut card = VCard::parse(concat!(
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:a\r\nFN:A\r\n",
+            "g1.TITLE;ALTID=1;LANGUAGE=de;PREF=1:Chef\r\nTITLE;ALTID=1;LANGUAGE=en:Boss\r\n",
+            "TITLE;ALTID=2:Chair\r\nNOTE;VALUE=uri;CREATED=20200101T000000Z:https://x.test\r\n",
+            "END:VCARD\r\n"
+        ))
+        .unwrap();
+        let patch = ContactPatch {
+            title: Patch::Set("Adviser".to_owned()),
+            note: Patch::Set("plain".to_owned()),
+            ..ContactPatch::default()
+        };
+        let now = "2026-12-28T00:00:00Z".parse().unwrap();
+        apply(&mut card, &patch, now).unwrap();
+        let text = card.serialize();
+        for line in [
+            "g1.TITLE;PREF=1:Adviser",
+            "TITLE;ALTID=2:Chair",
+            "NOTE:plain",
+        ] {
+            assert!(text.contains(&format!("\r\n{line}\r\n")), "{text}");
+        }
+        assert!(!text.contains("Boss"), "{text}");
     }
 }
