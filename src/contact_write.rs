@@ -154,7 +154,8 @@ pub async fn update(
     // asks for: a requested version is then reached by this service's own
     // conversion (Apple spellings become RFC 6350 properties and back), not
     // by the server's rendering of one version's data under another's label.
-    let preferred = sets_a_date_without_year(patch).then_some(Version::V3);
+    let wants_three = patch.version != Some(Version::V4) && sets_a_date_without_year(patch);
+    let preferred = wants_three.then_some(Version::V3);
     let mut existing = read_in_its_own_version(client, token, contact_href, preferred).await?;
     let mut plan = plan_update(&existing.vcard, patch, now);
     if plan.is_err() && preferred.is_some() {
@@ -284,7 +285,13 @@ async fn read_in_its_own_version(
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
         return Ok(default_rendering);
     };
-    if preferred.is_none_or(|version| version == card.version) && convert::foreign(&card).is_empty()
+    // Turned into 3.0 and back, embedded files lose their exact type.
+    let has_files = card
+        .properties
+        .iter()
+        .any(|property| property.value.starts_with("data:"));
+    if (has_files || preferred.is_none_or(|version| version == card.version))
+        && convert::foreign(&card).is_empty()
     {
         return Ok(default_rendering);
     }
@@ -400,23 +407,32 @@ fn name_differs(before: &str, after: &typed::ContactView) -> Option<String> {
         })
     };
     let full = |view: &typed::ContactView| view.full_name.clone().unwrap_or_default();
-    let left_over = |old: &str, new: &str, other: &str| {
-        let (new, other) = (words(new), words(other));
-        words(old)
-            .iter()
-            .any(|word| !new.contains(word) && other.contains(word))
+    // Names in Chinese or Japanese have no space between their parts.
+    let has = |text: &str, word: &String| {
+        if word.chars().any(|c| c > '\u{2e7f}') {
+            text.contains(word.as_str())
+        } else {
+            words(text).contains(word)
+        }
     };
-    let (new_full, new_parts) = (full(after), parts(after));
-    if left_over(&parts(&before), &new_parts, &new_full) {
+    let (old_full, new_full) = (full(&before), full(after));
+    let (old_parts, new_parts) = (parts(&before), parts(after));
+    let company = after.organization.as_deref().unwrap_or_default();
+    if !company.is_empty() && [&old_full, &new_full].contains(&&company.to_owned()) {
+        return None;
+    }
+    let left_in_full = |word: &String| !has(&new_parts, word) && has(&new_full, word);
+    if words(&old_parts).iter().any(left_in_full) {
         return Some(format!(
             "the displayed name is still \"{new_full}\"; to change it as well, send `full_name`"
         ));
     }
-    left_over(&full(&before), &new_full, &new_parts).then(|| {
+    let left_in_parts = |word: &String| has(&old_full, word) && !has(&new_full, word);
+    words(&new_parts).iter().any(left_in_parts).then(|| {
         let name = new_parts.split_whitespace().collect::<Vec<_>>().join(" ");
         format!(
-            "`given_name` and `family_name` were not changed to match and still say \"{name}\"; \
-             to change them as well, send them too"
+            "the name parts still say \"{name}\"; to change them as well, send `given_name`, \
+             `additional_names` or `family_name`"
         )
     })
 }
@@ -1240,6 +1256,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_name_that_was_changed_by_half_is_noticed() {
+        let card = |full: &str, name: &str, org: &str| {
+            format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:a\r\nFN:{full}\r\nN:{name};;\r\nORG:{org}\r\nEND:VCARD\r\n"
+            )
+        };
+        for (before, after, noticed) in [
+            (
+                ("山田太郎", "山田;太郎", ""),
+                ("山田太郎", "山田;次郎", ""),
+                true,
+            ),
+            (
+                ("山田太郎", "山田;太郎", ""),
+                ("山田次郎", "山田;太郎", ""),
+                true,
+            ),
+            (
+                ("山田太郎", "山田;太郎", ""),
+                ("山田次郎", "山田;次郎", ""),
+                false,
+            ),
+            (
+                ("Rossi Bakery", "Rossi;Marco", "Rossi Bakery"),
+                ("Rossi Bakery", "Verdi;Marco", "Rossi Bakery"),
+                false,
+            ),
+            (
+                ("Marco Rossi", "Rossi;Marco", "Acme"),
+                ("Marco Rossi", "Verdi;Marco", "Acme"),
+                true,
+            ),
+        ] {
+            let after = typed::view(&VCard::parse(&card(after.0, after.1, after.2)).unwrap());
+            let warning = name_differs(&card(before.0, before.1, before.2), &after);
+            assert_eq!(warning.is_some(), noticed, "{before:?} {warning:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_date_without_year_is_written_as_three_unless_the_call_needs_four() {
         for (change, three) in [
@@ -1247,6 +1303,7 @@ mod tests {
             (r#"{"birthday": "--04-15", "gender": {"sex": "F"}}"#, false),
             (r#"{"gender": {"sex": "F"}}"#, false),
             (r#"{"birthday": "1990-04-15"}"#, false),
+            (r#"{"birthday": "--04-15", "version": "4.0"}"#, false),
         ] {
             let fake = FakeStalwart::start(Version::V4, true).await;
             let client = fake.client();
@@ -1262,6 +1319,23 @@ mod tests {
                 .unwrap();
             assert_eq!(written.version == Version::V3, three, "{change}");
         }
+        let fake = FakeStalwart::start(Version::V4, true).await;
+        let href = format!("{BOOK}key.vcf");
+        let key = "KEY:data:application/pkix-cert;base64,AAAA";
+        fake.with(|state| {
+            state.seed(
+                &href,
+                &format!(
+                    "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:key\r\nFN:Key\r\n{key}\r\nEND:VCARD\r\n"
+                ),
+            );
+        });
+        let change = patch(r#"{"birthday": "--04-15"}"#);
+        update(&fake.client(), TOKEN, &href, None, &change, now())
+            .await
+            .unwrap();
+        let card = fake.with(|state| state.render(&href, Some(Version::V4)).unwrap());
+        assert!(card.contains("KEY:data:application/pkix-cert;"), "{card}");
     }
 
     #[tokio::test]
