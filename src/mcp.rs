@@ -675,7 +675,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
+        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
         annotations(
             title = "List contacts",
             read_only_hint = true,
@@ -800,7 +800,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, or organisation in one or all address books. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -928,7 +928,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. A supplied list (emails, phones, addresses, urls, ...) replaces the whole stored list; to add an entry, send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. The card is worked in the version its data is in (3.0 for Apple cards) unless `contact.version` asks for one, in which case it is converted; constructs the version does not define are converted to its forms or refused by name, never dropped. The card is read back in that version and the result is that readback; if the server does not serve it so, the previous card is restored and the call fails. Uses ETag concurrency control.",
+        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. A supplied text or list (note, emails, phones, addresses, urls, ...) replaces the whole stored one: take a text that a list cut from `get_contact` first; to add an entry, send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. The card is worked in the version its data is in (3.0 for Apple cards) unless `contact.version` asks for one, in which case it is converted; constructs the version does not define are converted to its forms or refused by name, never dropped. The card is read back in that version and the result is that readback; if the server does not serve it so, the previous card is restored and the call fails. Uses ETag concurrency control.",
         annotations(
             title = "Update contact",
             read_only_hint = false,
@@ -1026,7 +1026,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing; `get_contact` returns the whole card. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
+        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
         annotations(
             title = "Sync contacts",
             read_only_hint = true,
@@ -1304,7 +1304,7 @@ fn cut_text(text: &mut String) {
     if let Some((at, _)) = text.char_indices().nth(LISTED_TEXT_CHARS) {
         let more = text[at..].chars().count();
         text.truncate(at);
-        let _ = write!(text, "… [{more} more characters; get_contact has them]");
+        let _ = write!(text, "… [{more} {}", typed::CUT_MARK);
     }
 }
 
@@ -1314,13 +1314,8 @@ fn listed_contact(contact: DavContact) -> ContactSummary {
         contact: summary.contact.without_repeats(),
         ..summary
     };
-    listed.contact.note.iter_mut().for_each(cut_text);
+    listed.contact.texts_mut().into_iter().for_each(cut_text);
     listed.vcard.iter_mut().for_each(cut_text);
-    for property in &mut listed.contact.properties {
-        if let crate::vcard::PropertyValue::Text(text) = &mut property.value {
-            cut_text(text);
-        }
-    }
     listed
 }
 
@@ -1681,19 +1676,29 @@ mod tests {
 
     #[test]
     fn a_list_cuts_a_long_note_and_a_single_contact_does_not() {
-        let note = "ü".repeat(LISTED_TEXT_CHARS + 7);
+        let whole = "ü".repeat(LISTED_TEXT_CHARS + 7);
+        let note = &whole;
         let contact = || DavContact {
             href: "/x.vcf".to_owned(),
             etag: None,
             vcard: format!(
-                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nNOTE:{note}\r\nX-LOG:{note}\r\nEND:VCARD\r\n"
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nNOTE:{note}\r\nTITLE:{note}\r\nADR:;;{note};;;;\r\nX-LOG:{note}\r\nEND:VCARD\r\n"
             ),
         };
         let listed = listed_contact(contact()).contact;
         let end = "ü… [7 more characters; get_contact has them]";
-        assert!(listed.note.unwrap().ends_with(end));
+        assert!(listed.title.unwrap().ends_with(end));
+        assert!(listed.addresses[0].street.ends_with(end));
+        let note = listed.note.unwrap();
+        assert!(note.ends_with(end));
+        let back = ContactPatch {
+            note: typed::Patch::Set(note),
+            ..ContactPatch::default()
+        };
+        let refused = typed::validate(&back, false).unwrap_err().to_string();
+        assert!(refused.contains("get_contact first"), "{refused}");
         assert!(format!("{:?}", listed.properties).contains(end));
-        assert_eq!(contact_summary(contact()).contact.note, Some(note.clone()));
+        assert_eq!(contact_summary(contact()).contact.note, Some(whole));
     }
 
     #[test]

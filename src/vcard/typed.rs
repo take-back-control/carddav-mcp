@@ -333,6 +333,81 @@ pub struct ContactView {
     pub properties: Vec<PropertyView>,
 }
 
+/// Ends a text that a list of contacts cut. Such a text is not written back.
+pub const CUT_MARK: &str = "more characters; get_contact has them]";
+
+impl ContactView {
+    /// Every text that may be long; ids and members stay whole.
+    pub fn texts_mut(&mut self) -> Vec<&mut String> {
+        let mut texts: Vec<&mut String> = Vec::new();
+        for text in [
+            &mut self.full_name,
+            &mut self.given_name,
+            &mut self.family_name,
+            &mut self.organization,
+            &mut self.title,
+            &mut self.role,
+            &mut self.note,
+        ] {
+            texts.extend(text);
+        }
+        if let Some(name) = &mut self.name {
+            texts.extend([
+                &mut name.family,
+                &mut name.given,
+                &mut name.additional,
+                &mut name.prefixes,
+                &mut name.suffixes,
+            ]);
+        }
+        for list in [
+            &mut self.nicknames,
+            &mut self.emails,
+            &mut self.phones,
+            &mut self.organization_units,
+            &mut self.categories,
+            &mut self.languages,
+        ] {
+            texts.extend(list);
+        }
+        for entry in self
+            .email_entries
+            .iter_mut()
+            .chain(&mut self.phone_entries)
+            .chain(&mut self.impp)
+            .chain(&mut self.urls)
+        {
+            texts.push(&mut entry.value);
+            texts.extend(&mut entry.label);
+        }
+        for address in &mut self.addresses {
+            texts.extend(&mut address.label);
+            texts.extend([
+                &mut address.po_box,
+                &mut address.extended,
+                &mut address.street,
+                &mut address.locality,
+                &mut address.region,
+                &mut address.postal_code,
+                &mut address.country,
+            ]);
+        }
+        texts.extend(self.gender.iter_mut().map(|gender| &mut gender.identity));
+        for related in &mut self.related {
+            texts.push(&mut related.value);
+            texts.extend(&mut related.label);
+        }
+        for property in &mut self.properties {
+            match &mut property.value {
+                PropertyValue::Text(text) => texts.push(text),
+                PropertyValue::List(list) => texts.extend(list),
+                PropertyValue::Structured(parts) => texts.extend(parts.iter_mut().flatten()),
+            }
+        }
+        texts
+    }
+}
+
 pub fn view(card: &VCard) -> ContactView {
     let version = card.version;
     let mut view = ContactView {
@@ -993,6 +1068,14 @@ pub fn managed_names(patch: &ContactPatch) -> Vec<(&'static str, Vec<&'static st
 /// Validate sizes, shapes and conflicts before any network call, so a
 /// rejected input never reaches the stored card.
 pub fn validate(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
+    // `Debug` shows the texts of every field, also of those added later.
+    if format!("{patch:?}").contains(CUT_MARK) {
+        return Err(VcardError::Invalid(
+            "a text here was cut by a list of contacts, and writing it would lose the rest; \
+             read it with get_contact first"
+                .to_owned(),
+        ));
+    }
     validate_full_name(patch, create)?;
     check_len("full_name", patch.full_name.as_deref(), MAX_FIELD_BYTES)?;
     for (field, value) in [

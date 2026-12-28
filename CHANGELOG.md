@@ -16,7 +16,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 - A person saved with a company but without `given_name` and `family_name` gets a warning: Apple devices show only the company.
 - An address takes `city` for `locality`, and lists no longer repeat `PRODID`.
 - `members` reads and sets who is in a group, by `uid`. Before, only the raw `X-ADDRESSBOOKSERVER-MEMBER` lines could be set.
-- Lists show the first 1,000 characters of a note or another long text and how many more there are; `get_contact` shows all. Before, 100 contacts with long notes made an answer of 6 MB.
+- Lists show the first 1,000 characters of a note or another long text and how many more there are; `get_contact` shows all, and `update_contact` refuses to write a cut text back. Before, 100 contacts with long notes made an answer of 6 MB.
 - `sync_contacts` lists in `properties` only what no other field shows, like `list_contacts`.
 
 ### Fixed
