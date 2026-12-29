@@ -34,6 +34,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
 - A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
 - `create_contact` and `update_contact` no longer promise to undo every difference to what was written; fields that the server left out are in `warnings`.
 - **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
