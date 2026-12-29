@@ -33,6 +33,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
 - `create_contact` and `update_contact` no longer promise to undo every difference to what was written; fields that the server left out are in `warnings`.
 - **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
 - When a port is already in use, the error names the address and the setting.
