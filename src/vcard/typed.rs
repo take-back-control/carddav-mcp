@@ -254,7 +254,8 @@ pub struct Gender {
 pub struct Related {
     /// A name, or a URI when `uri` is true.
     pub value: String,
-    /// Lower-case, such as `spouse`, `child`, `friend`.
+    /// One of `spouse`, `sweetheart` (a partner), `child`, `parent`, `sibling`, `friend`,
+    /// `colleague`; for others, such as a godmother, use `label`.
     #[serde(default)]
     pub types: Vec<String>,
     /// Label as Apple shows it, such as `Spouse` or `Mentor`.
@@ -858,7 +859,7 @@ pub fn related_type_to_apple_label(relation: &str) -> Option<&'static str> {
         "sibling" => "Sibling",
         "child" => "Child",
         "spouse" => "Spouse",
-        "sweetheart" => "Partner",
+        "sweetheart" | "partner" => "Partner",
         "friend" => "Friend",
         "co-worker" | "colleague" => "Colleague",
         "assistant" => "Assistant",
@@ -1515,6 +1516,9 @@ mod tests {
         assert_eq!(view.related.len(), 2);
         assert_eq!(view.related[0].value, "Sam Example");
         assert_eq!(view.related[0].types, vec!["spouse"]);
+        for name in ["sweetheart", "partner"] {
+            assert_eq!(related_type_to_apple_label(name), Some("Partner"));
+        }
         assert_eq!(view.related[0].label.as_deref(), Some("Spouse"));
         assert_eq!(view.related[1].label.as_deref(), Some("Mentor"));
         assert_eq!(view.related[1].types.len(), 0);
