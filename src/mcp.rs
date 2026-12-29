@@ -864,7 +864,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact, or a group with `kind` and `members`, and return it as the server stored it. If the server does not serve the card as written, it is deleted again and the call fails.",
+        description = "Create a contact, or a group with `kind` and `members`, and return it as the server stored it; `warnings` names fields that the server left out. If the card cannot be read back in its version, it is deleted again and the call fails.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -913,7 +913,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Update only the supplied fields of a contact: omitted ones keep their value, `null` removes one. A supplied text or list replaces the whole stored one. So take a text that a list cut from `get_contact` first, and to add an entry send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. Returns the card as the server stored it; if it is not served as written, the previous card is restored and the call fails.",
+        description = "Update only the supplied fields of a contact: omitted ones keep their value, `null` removes one. A supplied text or list replaces the whole stored one. So take a text that a list cut from `get_contact` first, and to add an entry send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. Returns the card as the server stored it; `warnings` names fields that the server left out. If it cannot be read back in its version, the previous card is restored and the call fails.",
         annotations(
             title = "Update contact",
             read_only_hint = false,

@@ -33,6 +33,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- `create_contact` and `update_contact` no longer promise to undo every difference to what was written; fields that the server left out are in `warnings`.
+- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
 - When a port is already in use, the error names the address and the setting.
 - When a written card cannot be read back, the error no longer says to try again.
 - `CARDDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, `--check-config` called it valid, but no client could sign in.
