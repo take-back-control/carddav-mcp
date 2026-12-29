@@ -34,7 +34,7 @@ pub enum VcardError {
     Unrepresentable { version: Version, items: String },
 }
 
-/// The vCard versions this service reads and writes.
+// The vCard versions this service reads and writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub enum Version {
     #[serde(rename = "3.0")]
@@ -203,21 +203,21 @@ impl Property {
     }
 }
 
-/// A property value in its decoded, JSON-facing shape.
-///
-/// Which variant a property uses follows from its name: `NICKNAME` and
-/// `CATEGORIES` are lists, `N`, `ADR`, `ORG`, `GENDER` and `CLIENTPIDMAP`
-/// are structured, everything else is one text or URI value. A structured
-/// value whose components are all single is rendered as a flat list.
+// A property value in its decoded, JSON-facing shape.
+//
+// Which variant a property uses follows from its name: `NICKNAME` and
+// `CATEGORIES` are lists, `N`, `ADR`, `ORG`, `GENDER` and `CLIENTPIDMAP`
+// are structured, everything else is one text or URI value. A structured
+// value whose components are all single is rendered as a flat list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum PropertyValue {
-    /// One text, URI, date or base64 value.
+    // One text, URI, date or base64 value.
     Text(String),
-    /// Comma-separated values, or one value per component of a structured
-    /// property.
+    // Comma-separated values, or one value per component of a structured
+    // property.
     List(Vec<String>),
-    /// Structured components, each holding one or more values.
+    // Structured components, each holding one or more values.
     Structured(Vec<Vec<String>>),
 }
 

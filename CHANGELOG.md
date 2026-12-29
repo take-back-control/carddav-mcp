@@ -12,6 +12,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Changed
 
+- The tool list is shorter, which leaves more room in every chat, and says how to write a phone number.
 - `search_contacts` also searches job titles, roles and notes, so "heating" finds the plumber whose note says so. These come after the matches by name.
 - A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.

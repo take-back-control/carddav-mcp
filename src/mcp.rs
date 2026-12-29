@@ -263,14 +263,10 @@ pub struct ListContactsParams {
     /// Maximum contacts returned. Defaults to 25 and is capped at 100.
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
-    /// vCard version to return the cards in. Omit for the server's default
-    /// rendering, which is what clients that do not ask receive. The server
-    /// renders stored data in the version asked for, whatever version the
-    /// card was written in.
+    /// vCard version to return. Omit for the server's default.
     #[serde(default)]
     pub version: Option<Version>,
-    /// `next_cursor` from the previous page. Omit for the first page. Pages
-    /// are in href order; the cursor is bound to this address book.
+    /// `next_cursor` from the previous page. Omit for the first one.
     #[serde(default)]
     pub cursor: Option<String>,
 }
@@ -278,11 +274,9 @@ pub struct ListContactsParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GetContactParams {
-    /// Contact href returned by `list_contacts` or `search_contacts`, on
-    /// this server's DAV origin.
+    /// Contact href returned by `list_contacts` or `search_contacts`.
     pub contact_href: String,
-    /// vCard version to return the card in. Omit for the server's default
-    /// rendering; see `list_contacts`.
+    /// vCard version to return. Omit for the server's default.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -292,19 +286,13 @@ pub struct GetContactParams {
 pub struct SyncContactsParams {
     /// Address-book href returned by `list_address_books`.
     pub addressbook_href: String,
-    /// `sync_token` from the previous call. Omit for the initial sync, which
-    /// reports every card in the book. The token is opaque and bound to this
-    /// address book; one this server did not issue, or issued for another
-    /// book, is refused with instructions to start over.
+    /// `sync_token` from the previous call. Omit for the initial sync.
     #[serde(default)]
     pub sync_token: Option<String>,
-    /// Maximum entries (changed cards plus deletions) per call. Defaults to
-    /// 25 and is capped at 100. Call again with the returned `sync_token`
-    /// until `complete` is true.
+    /// Maximum changes per call. Defaults to 25 and is capped at 100.
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
-    /// vCard version to return changed cards in. Omit for the server's
-    /// default rendering; see `list_contacts`.
+    /// vCard version to return. Omit for the server's default.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -336,8 +324,8 @@ pub struct ContactSyncResult {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchContactsParams {
-    /// Text to find in name, email, phone, organisation, and postal address. Case and accents do not matter,
-    /// words may come in any order, and phone numbers in any notation.
+    /// Case and accents do not matter, words may come in any order, and phone numbers in any
+    /// notation.
     pub query: String,
     /// Optional address-book href. Omit to search every address book.
     #[serde(default)]
@@ -345,8 +333,7 @@ pub struct SearchContactsParams {
     /// Maximum contacts returned across all address books. Defaults to 25, capped at 100.
     #[serde(default = "default_contact_limit")]
     pub limit: usize,
-    /// vCard version to return the cards in. Omit for the server's default
-    /// rendering; see `list_contacts`.
+    /// vCard version to return. Omit for the server's default.
     #[serde(default)]
     pub version: Option<Version>,
 }
@@ -521,8 +508,7 @@ pub struct ContactPageResult {
 pub struct CreateContactParams {
     /// Address-book href returned by `list_address_books`.
     pub addressbook_href: String,
-    /// The contact; `full_name` is required. `version` selects vCard 3.0 (default, what Apple and
-    /// most `CardDAV` clients expect) or 4.0 (RFC 6350).
+    /// The contact; `full_name` is required.
     pub contact: ContactPatch,
 }
 
@@ -625,7 +611,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List every CardDAV address book the authenticated user can reach: their own and the ones other accounts shared with them, each with `owner`, `shared` and `rights` (`owner`, `read-write`, `read`, `custom`, `none`). Contact tools take any of these hrefs; the server's ACL decides what each permits.",
+        description = "List every address book the user can reach, their own and shared ones, each with `owner`, `shared` and `rights` (`owner`, `read-write`, `read`, `custom`, `none`).",
         annotations(
             title = "List address books",
             read_only_hint = true,
@@ -685,7 +671,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts in one address book, one page at a time in href order: up to `limit` (default 25, max 100) per call, `next_cursor` for the following page, `complete` when none follows, `total` for the book's size. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card. Use list_address_books first to obtain its href. `version` selects the vCard rendering returned.",
+        description = "List contacts in one address book, page by page in href order; `next_cursor` gives the next page and `total` the size of the book. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "List contacts",
             read_only_hint = true,
@@ -810,7 +796,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -878,7 +864,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact in an address book as vCard 3.0 (default, what Apple and most clients expect) or 4.0 (`contact.version`). Accepts every standard vCard field as typed input (names, emails, phones, addresses, birthday as YYYY-MM-DD or --MM-DD, anniversary, organization, photo, related people, categories, ...) plus `set_properties` for any other property. The new card is read back in the requested version and the result is that readback; if the server does not serve it in that version the card is deleted again and the call fails. A 4.0 result carries a warning describing how 3.0 readers receive the card. The write is protected with If-None-Match.",
+        description = "Create a contact, or a group with `kind` and `members`, and return it as the server stored it. If the server does not serve the card as written, it is deleted again and the call fails.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -927,7 +913,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Update only the supplied fields of a contact and preserve everything else as stored: omitted fields keep their value, `null` removes one, and properties not named (PHOTO, ADR, X-ABRELATEDNAMES, any extension) are untouched. A supplied text or list (note, emails, phones, addresses, urls, ...) replaces the whole stored one: take a text that a list cut from `get_contact` first; to add an entry, send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. The card is worked in the version its data is in (3.0 for Apple cards) unless `contact.version` asks for one, in which case it is converted; constructs the version does not define are converted to its forms or refused by name, never dropped. The card is read back in that version and the result is that readback; if the server does not serve it so, the previous card is restored and the call fails. Uses ETag concurrency control.",
+        description = "Update only the supplied fields of a contact: omitted ones keep their value, `null` removes one. A supplied text or list replaces the whole stored one. So take a text that a list cut from `get_contact` first, and to add an entry send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. Returns the card as the server stored it; if it is not served as written, the previous card is restored and the call fails.",
         annotations(
             title = "Update contact",
             read_only_hint = false,
@@ -977,7 +963,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Fetch one contact by href, in the server's default vCard rendering or in `version`. Returns the typed fields, every property (embedded media by size only) and the ETag, which `update_contact` and `delete_contact` accept. The href must be one this server's address books returned.",
+        description = "Fetch one contact with every field and property (photos by size only) and its ETag.",
         annotations(
             title = "Get contact",
             read_only_hint = true,
@@ -1025,7 +1011,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Report what changed in one address book since a `sync_token`: cards added or changed (with ETags) and hrefs deleted, up to `limit` entries per call, plus the `sync_token` for the next call. `properties` holds only the properties no other field shows. Details such as a chat service or a custom label may be missing, and a text over 1,000 characters is cut and says so; `get_contact` returns the whole card. Omit the token for the initial sync, which reports every card. Keep calling with the returned token until `complete` is true, then store that token; a later call with it returns only what changed since. A card that changes while a multi-page sync runs may be reported again next time; apply changes by href and nothing is lost or duplicated. A token this server did not issue, one for another book, or one the server can no longer serve from is refused with instructions to start over without a token.",
+        description = "Report what changed in one address book since a `sync_token`: cards added or changed, hrefs deleted, and the `sync_token` for the next call. Without a token it reports every card. Keep calling with the returned token until `complete` is true, then store it for next time. Apply changes by href: a card may be reported twice. A token that is refused means: start over without one. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Sync contacts",
             read_only_hint = true,

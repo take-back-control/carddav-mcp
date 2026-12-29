@@ -25,23 +25,20 @@ pub const MAX_EXTRA_PROPERTIES: usize = 128;
 /// Ends the text that stands in for embedded data, `<N base64 bytes omitted>`.
 const OMITTED_SUFFIX: &str = " base64 bytes omitted>";
 
-/// One property, lossless, as the tools read and write it.
+// One property, lossless, as the tools read and write it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PropertyView {
     /// Property name, upper-case, such as `TEL` or `X-ABRELATEDNAMES`.
     pub name: String,
-    /// Group prefix such as `item1`, which ties a property to its `X-ABLabel`.
+    /// Ties a property to its `X-ABLabel`, such as `item1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    /// Parameters by upper-case name. `TYPE=INTERNET,PREF` reads as
-    /// `{"TYPE": ["INTERNET", "PREF"]}`.
+    /// By upper-case name, such as `{"TYPE": ["INTERNET", "PREF"]}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Vec<String>>,
-    /// The decoded value. A string for text, URI, date and base64 values; a
-    /// list for `NICKNAME`/`CATEGORIES` and for structured properties (`N`,
-    /// `ADR`, `ORG`, `GENDER`, `CLIENTPIDMAP`) with one value per component;
-    /// nested lists only when a component itself holds several values.
+    /// A text; a list for `NICKNAME`, `CATEGORIES` and for the components of `N`, `ADR`, `ORG`,
+    /// `GENDER` and `CLIENTPIDMAP`; nested lists when a component has several values.
     pub value: PropertyValue,
 }
 
@@ -158,7 +155,7 @@ pub struct Entry {
     pub label: Option<String>,
 }
 
-/// Input form of [`Entry`]: a bare string or the full object.
+// Input form of [`Entry`]: a bare string or the full object.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(
     untagged,
@@ -210,7 +207,7 @@ pub struct StructuredName {
     pub suffixes: String,
 }
 
-/// A postal address (`ADR`) with its parameters.
+// A postal address (`ADR`) with its parameters.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Address {
@@ -218,7 +215,7 @@ pub struct Address {
     pub types: Vec<String>,
     #[serde(default)]
     pub preferred: bool,
-    /// Custom label (Apple `X-ABLabel`).
+    /// Custom label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default)]
@@ -236,7 +233,7 @@ pub struct Address {
     pub postal_code: String,
     #[serde(default)]
     pub country: String,
-    /// ISO 3166 country code companion (Apple `X-ABADR`).
+    /// ISO 3166 code, such as `de`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country_code: Option<String>,
 }
@@ -251,13 +248,13 @@ pub struct Gender {
     pub identity: String,
 }
 
-/// A related person: RFC 6350 `RELATED` or Apple `X-ABRELATEDNAMES`.
+// A related person: RFC 6350 `RELATED` or Apple `X-ABRELATEDNAMES`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Related {
     /// A name, or a URI when `uri` is true.
     pub value: String,
-    /// RFC 6350 relation types, lower-case, such as `spouse`, `child`, `friend`.
+    /// Lower-case, such as `spouse`, `child`, `friend`.
     #[serde(default)]
     pub types: Vec<String>,
     /// Label as Apple shows it, such as `Spouse` or `Mentor`.
@@ -268,22 +265,23 @@ pub struct Related {
     pub uri: bool,
 }
 
-/// Photo, logo or sound: inline data or a reference.
+// Photo, logo or sound: inline data or a reference.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[allow(clippy::struct_field_names)]
 pub struct Media {
-    /// IANA media type such as `image/jpeg`.
+    /// Such as `image/jpeg`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    /// External reference when the card does not embed the data.
+    /// Address of a photo that is not embedded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
-    /// Base64 data to embed. Read responses report only `inline_bytes`.
+    /// Base64 data to embed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
     /// Decoded size of embedded data, read only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
     pub inline_bytes: Option<usize>,
 }
 
@@ -917,25 +915,23 @@ fn null_as_empty<'de, D: serde::Deserializer<'de>>(
     Option::deserialize(deserializer).map(|value| Some(value.unwrap_or_default()))
 }
 
-/// A partial update, and the body of a create: on create every field is a
-/// `Set` against an empty card.
+// A partial update, and the body of a create: on create every field is a
+// `Set` against an empty card.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContactPatch {
-    /// Must equal the stored UID when supplied; a UID never changes on update.
+    /// Never changes on update.
     #[serde(default)]
     pub uid: Option<String>,
-    /// vCard version to write the card in. Omit for 3.0 on create, and on
-    /// update for the version the stored data is in (3.0 for Apple cards).
-    /// Conversion refuses, rather than drops, properties the target cannot hold.
+    /// vCard version to write. Omit for 3.0 on create, which most apps expect, and for the stored
+    /// one on update. What a version cannot hold is refused, not dropped.
     #[serde(default)]
     pub version: Option<Version>,
-    /// Display name (`FN`). Required on create; cannot be cleared. For a
-    /// person, send `given_name` and `family_name` as well: with a company on
-    /// the card, Apple devices otherwise show only the company.
+    /// Required on create; cannot be cleared. For a person, send `given_name` and `family_name` as
+    /// well: with a company on the card, Apple devices otherwise show only the company.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub full_name: Option<String>,
-    /// `N` given-name component. Other components of `N` are kept.
+    // `N` given-name component. Other components of `N` are kept.
     #[serde(default)]
     pub given_name: Patch<String>,
     #[serde(default)]
@@ -948,20 +944,21 @@ pub struct ContactPatch {
     pub name_suffixes: Patch<String>,
     #[serde(default)]
     pub nicknames: Patch<Vec<String>>,
-    /// Each entry is a string or `{value, types, preferred, label}`.
+    /// Each is a text or `{value, types, preferred, label}`, with types such as `home` or `work`.
     #[serde(default)]
     pub emails: Patch<Vec<EntryInput>>,
+    /// The same, with types such as `cell`, `work` or `home`. Write numbers with the country code
+    /// where it is known: `+49 171 2345678`.
     #[serde(default)]
     pub phones: Patch<Vec<EntryInput>>,
-    /// Instant-messaging URIs (`IMPP`), such as `xmpp:alice@example.test`.
+    /// Chat addresses, such as `xmpp:alice@example.test`.
     #[serde(default)]
     pub impp: Patch<Vec<EntryInput>>,
     #[serde(default)]
     pub urls: Patch<Vec<EntryInput>>,
     #[serde(default)]
     pub addresses: Patch<Vec<Address>>,
-    /// `ORG` name. Organizational units are kept unless `organization_units`
-    /// is also supplied.
+    /// The units stay unless `organization_units` is given.
     #[serde(default)]
     pub organization: Patch<String>,
     #[serde(default)]
@@ -972,43 +969,38 @@ pub struct ContactPatch {
     pub role: Patch<String>,
     #[serde(default)]
     pub note: Patch<String>,
-    /// `YYYY-MM-DD`, or `--MM-DD` when the year is unknown. Stored as RFC 6350
-    /// `BDAY` in vCard 4.0 and, in 3.0, as `BDAY` with Apple's omit-year
-    /// marker for the year-less form.
+    /// `YYYY-MM-DD`, or `--MM-DD` when the year is unknown.
     #[serde(default)]
     pub birthday: Patch<String>,
-    /// Same forms as `birthday`. `ANNIVERSARY` in 4.0; Apple `X-ABDATE` in 3.0.
+    /// Same forms as `birthday`.
     #[serde(default)]
     pub anniversary: Patch<String>,
     /// vCard 4.0 only.
     #[serde(default)]
     pub gender: Patch<Gender>,
-    /// `individual`, `group`, `org` or `location`. `KIND` in 4.0 and
-    /// `X-ADDRESSBOOKSERVER-KIND` in 3.0.
+    /// `individual`, `group`, `org` or `location`.
     #[serde(default)]
     pub kind: Patch<String>,
-    /// For a card with `kind` `group`: the `uid` of every contact in the group.
-    /// The list replaces the stored one, so send the present members as well.
+    /// For a `group`: the bare `uid` of every contact in it, the present members as well.
     #[serde(default)]
     pub members: Patch<Vec<String>>,
     #[serde(default)]
     pub categories: Patch<Vec<String>>,
-    /// Preferred languages (`LANG`), vCard 4.0 only.
+    /// Preferred languages; vCard 4.0 only.
     #[serde(default)]
     pub languages: Patch<Vec<String>>,
-    /// Related people. `RELATED` in 4.0; Apple `X-ABRELATEDNAMES` with a label
-    /// in 3.0, where a URI value is not representable.
+    /// In vCard 3.0 names only, no URIs.
     #[serde(default)]
     pub related: Patch<Vec<Related>>,
-    /// Embedded (`data_base64` + `media_type`) or referenced (`uri`) photo.
+    /// `data_base64` with `media_type`, or `uri`.
     #[serde(default)]
     pub photo: Patch<Media>,
-    /// Properties to set by name, including `X-` extensions: every stored
-    /// instance of each listed name is replaced by the listed ones. A name
-    /// also covered by a typed field above is a conflict.
+    /// Any other property by name, such as an Instagram profile: `{"name": "X-SOCIALPROFILE",
+    /// "params": {"TYPE": ["instagram"]}, "value": "https://www.instagram.com/ada"}`. Replaces all
+    /// stored ones of that name. Not for what a field above holds.
     #[serde(default)]
     pub set_properties: Vec<PropertyView>,
-    /// Property names to remove entirely, such as `["X-SOCIALPROFILE", "TZ"]`.
+    /// Property names to remove, such as `["X-SOCIALPROFILE", "TZ"]`.
     #[serde(default)]
     pub remove_properties: Vec<String>,
 }
