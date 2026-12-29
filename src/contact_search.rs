@@ -5,11 +5,22 @@
 //! `0171 2345678`.
 
 use crate::fold::fold;
-use crate::vcard::syntax;
+use crate::vcard::{registry::apple, syntax, typed::member_uid};
 
 /// What the comparison reads of a card.
 pub const SEARCH_PROPERTIES: &[&str] = &[
-    "FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG", "ADR", "TITLE", "ROLE", "NOTE",
+    "FN",
+    "N",
+    "NICKNAME",
+    "EMAIL",
+    "TEL",
+    "ORG",
+    "ADR",
+    "TITLE",
+    "ROLE",
+    "MEMBER",
+    apple::MEMBER,
+    "NOTE",
 ];
 /// How many of them, from the start, make a direct match.
 pub const DIRECT: usize = 6;
@@ -26,13 +37,16 @@ const MIN_PHONE_DIGITS: usize = 6;
 pub enum Match {
     /// By name, email, phone or organisation alone.
     Direct,
-    /// Only together with a postal address, a job or a note.
+    /// Only together with a postal address, a job or a note, or a group by the
+    /// `uid` of a contact in it.
     Detail,
 }
 
 pub struct Query {
     /// All of them must occur, in any order.
     words: Vec<String>,
+    /// The text as a `uid`.
+    uid: String,
     /// The digits, when the text looks like a phone number.
     phone: Option<String>,
 }
@@ -46,6 +60,7 @@ impl Query {
                 .all(|c| c.is_ascii_digit() || " +-/.()".contains(c));
         Self {
             words: fold(text).split_whitespace().map(str::to_owned).collect(),
+            uid: member_uid(text).to_owned(),
             phone: phone.then_some(digits),
         }
     }
@@ -56,6 +71,7 @@ impl Query {
         let mut text = String::new();
         let mut details = String::new();
         let mut same_phone = false;
+        let mut has_member = false;
         for line in syntax::unfold(card) {
             let Some((head, value)) = line.split_once(':') else {
                 continue;
@@ -69,6 +85,12 @@ impl Query {
                 continue;
             };
             let value = syntax::unescape_text(value);
+            // Only the whole `uid`: a part of one means nothing.
+            if ["MEMBER", apple::MEMBER].contains(&SEARCH_PROPERTIES[place]) {
+                has_member |=
+                    !self.uid.is_empty() && member_uid(&value).eq_ignore_ascii_case(&self.uid);
+                continue;
+            }
             same_phone |= name.eq_ignore_ascii_case("TEL")
                 && self
                     .phone
@@ -87,7 +109,8 @@ impl Query {
             return Some(Match::Direct);
         }
         let anywhere = |word: &String| direct(word) || details.contains(word);
-        (!self.words.is_empty() && self.words.iter().all(anywhere)).then_some(Match::Detail)
+        (has_member || (!self.words.is_empty() && self.words.iter().all(anywhere)))
+            .then_some(Match::Detail)
     }
 }
 
@@ -163,6 +186,22 @@ mod tests {
         }
         assert_eq!(SEARCH_PROPERTIES[DIRECT], "ADR");
         assert_eq!(SEARCH_PROPERTIES[NOTE], "NOTE");
+    }
+
+    #[test]
+    fn the_uid_of_a_contact_finds_its_groups() {
+        for name in ["MEMBER", "X-ADDRESSBOOKSERVER-MEMBER"] {
+            let group = format!("FN:Choir\n{name}:urn:uuid:7F3A-11\n{name}:urn:uuid:7F3A-22\n");
+            for (query, expected) in [
+                ("7f3a-22", Some(Match::Detail)),
+                ("urn:uuid:7F3A-11", Some(Match::Detail)),
+                ("7F3A", None),
+                ("choir 7F3A-11", None),
+                ("uuid", None),
+            ] {
+                assert_eq!(Query::new(query).matches(&group), expected, "{query}");
+            }
+        }
     }
 
     #[test]

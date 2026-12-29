@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Added
 
+- `search_contacts` finds the groups that a contact is in by its `uid`.
 - `suspicious` marks contacts whose text tries to give the assistant orders or to look like something else; the contacts view shows the mark. It also marks birthdays, contacts that cannot be read, and texts next to a value, such as an address label.
 - `--check-config` names each `CARDDAV_MCP_` variable that it does not know, such as a misspelled one.
 

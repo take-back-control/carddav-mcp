@@ -15,7 +15,7 @@ for services you run or own.
 | `get_contact` | read | Fetch one contact by href, in the server's default vCard rendering or in `version`. |
 | `list_address_books` | read | List every address book the user can reach, their own and the ones shared with them, each with `owner`, `shared` and `rights`. |
 | `list_contacts` | read | List contacts in one address book, one page at a time in href order, with `next_cursor` for the following page. |
-| `search_contacts` | read | Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books. |
+| `search_contacts` | read | Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books, or the groups of a contact by its `uid`. |
 | `sync_contacts` | read | Report what changed in one address book since a `sync_token`: cards added or changed and hrefs deleted, plus the next `sync_token`. |
 | `upcoming_birthdays` | read | List contacts whose birthday falls within the next N days, across one or all address books. |
 | `update_contact` | write · destructive | Update only the supplied fields of a contact and keep everything else as stored. |

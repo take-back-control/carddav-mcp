@@ -325,7 +325,7 @@ pub struct ContactSyncResult {
 #[serde(deny_unknown_fields)]
 pub struct SearchContactsParams {
     /// Case and accents do not matter, words may come in any order, and phone numbers in any
-    /// notation.
+    /// notation. The `uid` of a contact finds the groups it is in.
     pub query: String,
     /// Optional address-book href. Omit to search every address book.
     #[serde(default)]
@@ -796,7 +796,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. The `uid` of a contact finds the groups it is in. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
