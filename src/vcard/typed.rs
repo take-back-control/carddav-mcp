@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::registry::{self, ValueKind, apple};
 use super::{PropertyValue, VCard, VcardError, Version, convert, syntax};
 use crate::birthday;
+use crate::suspicious::is_suspicious;
 
 pub const MAX_FIELD_BYTES: usize = 4096;
 pub const MAX_NOTE_BYTES: usize = 64 * 1024;
@@ -498,10 +499,14 @@ pub fn view(card: &VCard) -> ContactView {
         .iter()
         .map(|property| PropertyView::from_property(property, version))
         .collect();
-    let texts = view.texts_mut();
-    view.suspicious = texts
+    // Not in `texts_mut`, which is also for cutting. The address label keeps
+    // its backslash escapes in the parameter.
+    let in_params = view
+        .properties
         .iter()
-        .any(|text| crate::suspicious::is_suspicious(text));
+        .flat_map(|property| property.params.values().flatten())
+        .any(|text| is_suspicious(&syntax::unescape_text(text)));
+    view.suspicious = in_params || view.texts_mut().iter().any(|text| is_suspicious(text));
     view
 }
 

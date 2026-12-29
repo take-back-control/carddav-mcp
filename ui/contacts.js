@@ -26,7 +26,7 @@ function birthdays(list) {
   const day = (d) => (d === 0 ? "Today" : d === 1 ? "Tomorrow" : `in ${d} days`);
   return [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Birthdays"), h("span", { class: "muted" }, d.days === 1 ? "Next day" : `Next ${d.days} days`))),
     list.length ? list.map((b) => h("div", { class: "c" + (b.days_until < 2 ? " soon" : "") }, h("div", { class: "row" }, h("span", { class: "a", "aria-hidden": "true" }, initials(b.full_name || "?")),
-      h("span", { class: "n" }, h("strong", {}, b.full_name || "No name"), h("small", {}, birthday("--" + b.month_day) + (b.turning ? `, turns ${b.turning}` : ""))), h("span", { class: "r" }, day(b.days_until)))))
+      h("span", { class: "n" }, h("strong", {}, b.full_name || "No name"), b.suspicious && h("span", { class: "warn small" }, "Suspicious text"), h("small", {}, birthday("--" + b.month_day) + (b.turning ? `, turns ${b.turning}` : ""))), h("span", { class: "r" }, day(b.days_until)))))
       : h("p", { class: "note" }, "No birthdays in this period."),
     missing ? h("p", { class: "muted" }, "Some contacts could not be read, so birthdays may be missing.") : ""];
 }

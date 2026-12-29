@@ -60,6 +60,29 @@ const ENV_STALWART_CONNECT_IP: &str = "CARDDAV_MCP_STALWART_CONNECT_IP";
 /// `invalid_target` at `/authorize` for anything it does not know.
 const ENV_STALWART_AUDIENCE: &str = "CARDDAV_MCP_STALWART_AUDIENCE";
 
+const PREFIX: &str = "CARDDAV_MCP_";
+/// Every setting that starts with [`PREFIX`].
+const KNOWN_SETTINGS: &[&str] = &[
+    ENV_RESOURCE_URL,
+    ENV_AUTH_SERVER_URL,
+    ENV_STALWART_DAV_BASE_URL,
+    ENV_BIND_ADDR,
+    ENV_METRICS_BIND_ADDR,
+    ENV_DCR_CLIENT_ID,
+    ENV_RATE_LIMIT_READS,
+    ENV_RATE_LIMIT_WRITES,
+    ENV_DAV_MAX_RESPONSE_BYTES,
+    ENV_TRUSTED_PROXY_HOPS,
+    ENV_STALWART_CONNECT_IP,
+    ENV_STALWART_AUDIENCE,
+    oauth_redirect::ENV_OAUTH_REDIRECT_URIS,
+    crate::origin_allowlist::ENV_ALLOWED_ORIGINS,
+    crate::tool_access::ENV_READ_ONLY,
+    crate::tool_access::ENV_TOOLS,
+    crate::tool_access::ENV_DISABLED_TOOLS,
+    "CARDDAV_MCP_LOG_FORMAT",
+];
+
 const DEFAULT_RATE_LIMIT_READS: u32 = 60;
 const DEFAULT_RATE_LIMIT_WRITES: u32 = 30;
 pub const DEFAULT_DAV_MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -117,14 +140,14 @@ pub struct Config {
 
 impl Config {
     /// Pure constructor. Validates URLs are absolute http(s) and strips
-    /// trailing slashes. Used directly by tests; `from_env` wraps it.
+    /// trailing slashes, and `/mcp` from the resource URL. Used directly by tests; `from_env` wraps it.
     pub fn new(
         resource_url: impl Into<String>,
         authorization_server: impl Into<String>,
         stalwart_dav_base_url: impl Into<String>,
         bind_addr: SocketAddr,
     ) -> Result<Self> {
-        let resource_url = strip_trailing_slash(resource_url.into());
+        let resource_url = without_mcp_path(resource_url.into());
         let authorization_server = strip_trailing_slash(authorization_server.into());
         let stalwart_dav_base_url = strip_trailing_slash(stalwart_dav_base_url.into());
         validate_url(&resource_url, ENV_RESOURCE_URL)?;
@@ -223,6 +246,42 @@ impl Config {
         };
         Ok(cfg)
     }
+}
+
+/// The names that start with [`PREFIX`] but are no setting, such as a
+/// misspelled one.
+pub fn unknown_settings(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut unknown: Vec<String> = names
+        .filter(|name| name.starts_with(PREFIX) && !KNOWN_SETTINGS.contains(&name.as_str()))
+        .collect();
+    without_service_links(PREFIX, &mut unknown);
+    unknown.sort();
+    unknown
+}
+
+/// Kubernetes sets `…SERVICE_HOST`, `…PORT` and more by itself where a Service
+/// has the name of this server.
+fn without_service_links(prefix: &str, names: &mut Vec<String>) {
+    if names.contains(&format!("{prefix}SERVICE_HOST")) {
+        names.retain(|name| {
+            let rest = &name[prefix.len()..];
+            !rest.starts_with("SERVICE_") && !rest.starts_with("PORT")
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_kubernetes_adds_is_not_called_unknown() {
+    let left = |names: &[&str]| {
+        let mut names = names.iter().map(|name| format!("X_{name}")).collect();
+        without_service_links("X_", &mut names);
+        names
+    };
+    let added = ["SERVICE_HOST", "SERVICE_PORT_HTTP", "PORT", "PORT_80_TCP"];
+    assert!(left(&added).is_empty());
+    assert_eq!(left(&["SERVICE_HOST", "READONLY"]), ["X_READONLY"]);
+    assert_eq!(left(&["PORT"]), ["X_PORT"]);
 }
 
 /// Resolve the metrics listener bind address. Priority: explicit env →
@@ -334,6 +393,17 @@ fn parse_trusted_proxy_hops() -> Result<usize> {
     )
 }
 
+/// People also give the address that they enter in the client. The server adds
+/// `/mcp` itself.
+fn without_mcp_path(raw: String) -> String {
+    let url = strip_trailing_slash(raw);
+    match url.strip_suffix("/mcp") {
+        // `https://mcp` is a host name.
+        Some(origin) if !origin.ends_with('/') => origin.to_owned(),
+        _ => url,
+    }
+}
+
 fn strip_trailing_slash(mut s: String) -> String {
     while s.ends_with('/') {
         s.pop();
@@ -359,6 +429,40 @@ mod tests {
     #[test]
     fn strips_trailing_slash_on_resource_url() {
         assert_eq!(cfg().resource_url, "https://carddav-mcp.example.test");
+    }
+
+    #[test]
+    fn the_resource_url_may_end_in_mcp() {
+        for (given, used) in [
+            ("https://a.example.test/mcp", "https://a.example.test"),
+            ("https://a.example.test/mcp/", "https://a.example.test"),
+            ("https://mcp", "https://mcp"),
+        ] {
+            let config = Config::new(
+                given,
+                "https://login.example.test/oidc",
+                "https://dav.example.test",
+                SocketAddr::from(([0, 0, 0, 0], 3000)),
+            )
+            .unwrap();
+            assert_eq!(config.resource_url, used);
+            assert_eq!(config.stalwart_audience, used);
+        }
+    }
+
+    #[test]
+    fn only_unknown_settings_are_named() {
+        let example: Vec<String> = include_str!("../.env.example")
+            .lines()
+            .filter_map(|line| line.trim_start_matches(['#', ' ']).split_once('='))
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| name.starts_with(PREFIX))
+            .collect();
+        assert!(example.len() > 5);
+        assert!(unknown_settings(example.into_iter()).is_empty());
+        let misspelled = format!("{PREFIX}READONLY");
+        let names = [misspelled.clone(), "OTHER".to_owned()];
+        assert_eq!(unknown_settings(names.into_iter()), [misspelled]);
     }
 
     #[test]
@@ -492,5 +596,8 @@ mod tests {
             .collect();
         in_readme.sort_unstable();
         assert_eq!(in_code, in_readme);
+        let mut known = KNOWN_SETTINGS.to_vec();
+        known.sort_unstable();
+        assert_eq!(in_code, known);
     }
 }

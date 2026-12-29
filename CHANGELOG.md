@@ -7,7 +7,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Added
 
-- `suspicious` marks contacts whose text tries to give the assistant orders or to look like something else; the contacts view shows the mark.
+- `suspicious` marks contacts whose text tries to give the assistant orders or to look like something else; the contacts view shows the mark. It also marks birthdays, contacts that cannot be read, and texts next to a value, such as an address label.
+- `--check-config` names each `CARDDAV_MCP_` variable that it does not know, such as a misspelled one.
 
 ### Changed
 
@@ -28,8 +29,11 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Fixed
 
+- When a port is already in use, the error names the address and the setting.
 - When a written card cannot be read back, the error no longer says to try again.
-- A soft line break from Word becomes a normal line break.
+- `CARDDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, `--check-config` called it valid, but no client could sign in.
+- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
+- A soft line break from Word and a single carriage return become a normal line break. Before, a single carriage return was dropped and two lines ran together.
 - Invisible control characters in a contact are left out; the contact format forbids them.
 - Several calls at the same time no longer fail with "HTTP 400". The contacts server takes only a few requests per person at once; the others now wait and are repeated.
 - **Security:** a contact with many thousands of labelled numbers no longer takes seconds to read, during which others wait, and tokens with a signature type that is not accepted no longer make the server ask the sign-in service.

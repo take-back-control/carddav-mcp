@@ -351,19 +351,19 @@ pub fn unescape_text(value: &str) -> String {
 }
 
 /// Encode a single text value. Commas and semicolons are escaped so the value
-/// stays one list element and one component; CR is dropped and LF becomes
-/// `\n`, which is also what blocks property injection through a value.
+/// stays one list element and one component; every line break becomes `\n`,
+/// which is also what blocks property injection through a value.
 pub fn escape_text(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
-    for character in value.chars() {
+    for character in value.replace("\r\n", "\n").chars() {
         match character {
             '\\' => output.push_str("\\\\"),
             // RFC 6350 allows no control character but the tab.
             other
                 if other.is_control()
-                    && !matches!(other, '\t' | '\n' | '\u{b}' | '\u{c}' | '\u{85}') => {}
+                    && !matches!(other, '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}') => {}
             // Word writes its soft line break as a vertical tab.
-            '\n' | '\u{b}' | '\u{c}' | '\u{85}' => output.push_str("\\n"),
+            '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' => output.push_str("\\n"),
             ';' => output.push_str("\\;"),
             ',' => output.push_str("\\,"),
             other => output.push(other),
@@ -405,6 +405,11 @@ mod tests {
     #[test]
     fn control_characters_are_not_written() {
         assert_eq!(escape_text("a\u{7}b\tc\r\nd\u{b}e\u{7f}"), "ab\tc\\nd\\ne");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_is_a_line_break() {
+        assert_eq!(escape_text("one\rtwo\r\nthree"), "one\\ntwo\\nthree");
     }
 
     #[test]

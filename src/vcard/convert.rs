@@ -408,9 +408,11 @@ fn to_v3(
             let types: Vec<String> = types.iter().map(|value| (*value).to_owned()).collect();
             // The parameter text is already backslash-escaped text; only a
             // real line break (from a caret escape) needs encoding.
-            let mut label_property =
-                Property::new("LABEL", label.replace('\r', "").replace('\n', "\\n"))
-                    .with_group(Some(group));
+            let mut label_property = Property::new(
+                "LABEL",
+                label.replace("\r\n", "\n").replace(['\r', '\n'], "\\n"),
+            )
+            .with_group(Some(group));
             label_property.set_param("TYPE", types);
             output.push(property);
             output.push(label_property);
@@ -1174,6 +1176,12 @@ mod tests {
             down.find("LABEL").unwrap().value,
             "Simon Perreault\\n2875 boul. Laurier\\, suite D2-630\\nQuebec, QC, Canada\\nG1V 2M2"
         );
+        let mut breaks = card_with(Version::V4, &[("FN", "x")]);
+        breaks
+            .properties
+            .push(Property::new("ADR", ";;1 Way;;;;").with_param("LABEL", &["a\rb\r\nc"]));
+        let down = convert(&breaks, Version::V3).unwrap();
+        assert_eq!(down.find("LABEL").unwrap().value, "a\\nb\\nc");
         // SORT-AS with two values has no single SORT-STRING and is refused.
         let mut two_sort = card_with(Version::V4, &[("FN", "x")]);
         two_sort
