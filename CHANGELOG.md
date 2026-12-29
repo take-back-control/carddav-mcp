@@ -3,69 +3,60 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-30
+
+### Before you upgrade
+
+- `sync_contacts` lists in `properties` only what no other field shows, like `list_contacts`. For the whole card, call `get_contact`.
+- `list_contacts`, `search_contacts` and `sync_contacts` show the first 1,000 characters of a note or another long text and how many more there are. `get_contact` shows all, and `update_contact` refuses to write a cut text back. Before, 100 contacts with long notes made an answer of 6 MB.
+- One page of contacts may take at most four times `CARDDAV_MCP_DAV_MAX_RESPONSE_BYTES` (32 MB by default). Above that, the error says to ask for fewer contacts at once.
+- `--check-config` fails when a variable still holds the value from `.env.example`, and names it. Before, it called the settings valid.
+
+### Security
+
+- `suspicious` marks contacts whose text tries to give the assistant orders, such as a note addressed to AI assistants, or to look like something else. It also marks birthdays, contacts that cannot be read, and texts next to a value, such as an address label. The contacts view shows the mark.
+- An unusually large contact no longer slows the server down for others.
+- Tokens with a signature type that is not accepted are refused without asking the sign-in service.
 
 ### Added
 
+- `members` reads and sets who is in a group, by `uid`. Before, this took the raw `MEMBER` or `X-ADDRESSBOOKSERVER-MEMBER` properties.
 - `search_contacts` finds the groups that a contact is in by its `uid`.
-- `suspicious` marks contacts whose text tries to give the assistant orders or to look like something else; the contacts view shows the mark. It also marks birthdays, contacts that cannot be read, and texts next to a value, such as an address label.
+- `search_contacts` also searches postal addresses, job titles, roles and notes, so "heating" finds the plumber whose note says so. These contacts come after those found by name, email, phone or organisation.
 - `--check-config` names each `CARDDAV_MCP_` variable that it does not know, such as a misspelled one.
-
-### Changed
-
-- The schema names the types of related people. `partner` gets the label Partner; before, only `sweetheart` did.
-- The tool list is shorter, which leaves more room in every chat, and says how to write a phone number.
-- `search_contacts` also searches job titles, roles and notes, so "heating" finds the plumber whose note says so. These come after the matches by name.
-- A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
-- When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
-- `search_contacts` also finds a town, street, postcode or country. Contacts found only by address come after those found by name, email, phone or organisation.
-- An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
-- Errors say what is wrong with the contacts server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
-- Screen readers read the entries of the birthday view as text. Before, each was announced as a button that cannot be used.
-- The start page and the README name the current menus of Claude and ChatGPT.
-- `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
-- A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.
 - `update_contact` says when only the displayed name or only its parts were changed, so that the two now differ.
 - A person saved with a company but without `given_name` and `family_name` gets a warning: Apple devices show only the company.
-- An address takes `city` for `locality`, and lists no longer repeat `PRODID`.
-- `members` reads and sets who is in a group, by `uid`. Before, only the raw `X-ADDRESSBOOKSERVER-MEMBER` lines could be set.
-- Lists show the first 1,000 characters of a note or another long text and how many more there are; `get_contact` shows all, and `update_contact` refuses to write a cut text back. Before, 100 contacts with long notes made an answer of 6 MB.
-- `sync_contacts` lists in `properties` only what no other field shows, like `list_contacts`.
-
-### Fixed
-
-- Notes to "AIs", and notes to an assistant about an invoice or a thread, are marked; headings about AI that handles calendars or content are not.
-- More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
-- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
-- `create_contact` and `update_contact` no longer promise to undo every difference to what was written; fields that the server left out are in `warnings`.
-- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
-- When a port is already in use, the error names the address and the setting.
-- When a written card cannot be read back, the error no longer says to try again.
-- `CARDDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, `--check-config` called it valid, but no client could sign in.
-- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
-- A soft line break from Word and a single carriage return become a normal line break. Before, a single carriage return was dropped and two lines ran together.
-- Invisible control characters in a contact are left out; the contact format forbids them.
-- Several calls at the same time no longer fail with "HTTP 400". The contacts server takes only a few requests per person at once; the others now wait and are repeated.
-- **Security:** a contact with many thousands of labelled numbers no longer takes seconds to read, during which others wait, and tokens with a signature type that is not accepted no longer make the server ask the sign-in service.
-- `create_contact` for an address book that does not exist says so. Before, it said that the contact exists already.
-- When the answer to a change or deletion gets lost, the error says that the change may have been made.
-- A contact that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
-- A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
-- A birthday or anniversary without a year is written as vCard 3.0 where the card allows it, so iPhones show it.
-
-## [0.8.0] - 2026-12-28
+- An address takes `city` for `locality`.
 
 ### Changed
 
-- An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
-- A field that vCard 3.0 lacks (`gender`, `languages`, some values of `kind`) is refused on a card stored as 3.0 unless the call says `version: "4.0"`. Before, the card could turn into 4.0 without a word.
+- An edit without `version` keeps a contact in the vCard version its data is in. Before, a vCard 4.0 contact could be rewritten as 3.0, and a 3.0 contact as 4.0. Only a card that mixes both versions is still converted.
+- A field that vCard 3.0 lacks (`gender`, `languages`, some values of `kind`) is therefore refused on a contact whose data is in 3.0 form, such as one from an Apple device, unless the call says `version: "4.0"`.
+- A birthday or anniversary without a year is written as vCard 3.0 where the card allows it, so iPhones show it.
+- A call that lacks fields inside an object or a list is told all of them at once, each with its place and description. Before, only the first name came back.
+- A call with a misspelled argument that also lacks one is told both.
+- An error about a field inside an argument reads "The tool did not run: …" instead of naming a technical cause.
+- Errors say what is wrong with the contacts server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
+- A write refused because the contact changed or already exists says what to do next.
+- The tool list is shorter, which leaves more room in every chat. It says how to write a phone number and names the types of related people; `partner` gets the label Partner, like `sweetheart`.
+- Lists no longer repeat `PRODID`, the program that wrote the card.
+- The start page and the README name the current menus of Claude and ChatGPT.
 
 ### Fixed
 
-- `update_contact` keeps "preferred" marks, anniversaries and birthdays without a year as they are stored. Before, an edit of another field could rewrite them in the other vCard version's form, which vCard 3.0 readers do not understand. Only a card that mixes both versions is still converted.
-- `upcoming_birthdays` shows a birthday without a year as `--01-05`, not with Apple's placeholder year 1604.
+- Several calls at the same time no longer fail with status 400. The contacts server takes only a few requests per person at once; the others now wait and are repeated.
+- `update_contact` keeps "preferred" marks, anniversaries and birthdays without a year as they are stored. Before, an edit of another field could rewrite them in the other vCard version's form.
+- A new `title`, `role` or `note` leaves a second one on the card alone. Before, it was deleted without a word.
 - `update_contact` refuses `full_name: null`. Before, it reported success and changed nothing.
-- A write refused because the contact changed or already exists says what to do next.
+- When the answer to a change or deletion gets lost, the error says that the change may have been made.
+- A contact that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
+- `create_contact` for an address book that does not exist says so. Before, it said that the contact exists already.
+- A soft line break from Word and a single carriage return become a normal line break. Before, a single carriage return was dropped and two lines ran together.
+- Invisible control characters in a text are not written to the contact; the contact format forbids them.
+- `upcoming_birthdays` shows a birthday without a year as `--01-05`, not with Apple's placeholder year 1604.
+- `CARDDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, `--check-config` called it valid, but no client could sign in.
+- When a port is already in use, the error names the address and the setting.
+- Screen readers read the entries of the birthday view as text. Before, each was announced as a button that cannot be used.
 
 ## [0.7.0] - 2026-12-28
 

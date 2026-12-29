@@ -3,8 +3,8 @@
 Contacts are vCards, and an update keeps everything it does not change. Every returned contact has
 typed fields (`full_name`, `given_name`, `emails`, `phones`, `addresses`,
 `birthday`, `anniversary`, `organization`, `related`, `photo`, ...), a
-`properties` list holding the whole card with parameters. In `list_contacts`
-and `search_contacts` that list holds only the properties no typed field shows;
+`properties` list holding the whole card with parameters. In `list_contacts`,
+`search_contacts` and `sync_contacts` that list holds only the properties no typed field shows;
 details such as a chat service or a custom label may be missing, and
 `get_contact` returns the whole card. Lists also cut a text such as a note at
 1,000 characters and say how much is missing. The bytes of an embedded photo, logo or

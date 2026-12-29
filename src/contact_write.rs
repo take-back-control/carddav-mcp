@@ -335,14 +335,14 @@ async fn read_in_its_own_version(
     })
 }
 
-/// Fetch the card in `version` and check that this is what the server serves:
-/// that version, nothing foreign to it, the same UID. The error text is what
-/// the caller reads, so it says what was asked and what came back.
 /// Without the advice to try again: the card was written.
 fn cause(error: &CardDavError) -> String {
     error.to_string().replace(crate::upstream::AGAIN, "")
 }
 
+/// Fetch the card in `version` and check that this is what the server serves:
+/// that version, nothing foreign to it, the same UID. The error text is what
+/// the caller reads, so it says what was asked and what came back.
 async fn readback(
     client: &CardDavClient,
     token: &str,
