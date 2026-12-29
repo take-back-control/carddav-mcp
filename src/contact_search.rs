@@ -8,7 +8,13 @@ use crate::fold::fold;
 use crate::vcard::syntax;
 
 /// What the comparison reads of a card.
-pub const SEARCH_PROPERTIES: &[&str] = &["FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG", "ADR"];
+pub const SEARCH_PROPERTIES: &[&str] = &[
+    "FN", "N", "NICKNAME", "EMAIL", "TEL", "ORG", "ADR", "TITLE", "ROLE", "NOTE",
+];
+/// How many of them, from the start, make a direct match.
+pub const DIRECT: usize = 6;
+/// Where the notes stand, which can be long.
+pub const NOTE: usize = SEARCH_PROPERTIES.len() - 1;
 
 /// Shorter digit strings are compared as text only: they are in too many
 /// numbers.
@@ -20,8 +26,8 @@ const MIN_PHONE_DIGITS: usize = 6;
 pub enum Match {
     /// By name, email, phone or organisation alone.
     Direct,
-    /// Only together with a postal address.
-    Address,
+    /// Only together with a postal address, a job or a note.
+    Detail,
 }
 
 pub struct Query {
@@ -48,7 +54,7 @@ impl Query {
     /// one bad name is still found.
     pub fn matches(&self, card: &str) -> Option<Match> {
         let mut text = String::new();
-        let mut addresses = String::new();
+        let mut details = String::new();
         let mut same_phone = false;
         for line in syntax::unfold(card) {
             let Some((head, value)) = line.split_once(':') else {
@@ -56,22 +62,22 @@ impl Query {
             };
             let name = head.split(';').next().unwrap_or_default();
             let name = name.rsplit('.').next().unwrap_or_default();
-            if !SEARCH_PROPERTIES
+            let Some(place) = SEARCH_PROPERTIES
                 .iter()
-                .any(|searched| name.eq_ignore_ascii_case(searched))
-            {
+                .position(|searched| name.eq_ignore_ascii_case(searched))
+            else {
                 continue;
-            }
+            };
             let value = syntax::unescape_text(value);
             same_phone |= name.eq_ignore_ascii_case("TEL")
                 && self
                     .phone
                     .as_ref()
                     .is_some_and(|wanted| same_number(&digits(&value), wanted));
-            let target = if name.eq_ignore_ascii_case("ADR") {
-                &mut addresses
-            } else {
+            let target = if place < DIRECT {
                 &mut text
+            } else {
+                &mut details
             };
             target.push_str(&fold(&value));
             target.push('\n');
@@ -80,8 +86,8 @@ impl Query {
         if same_phone || (!self.words.is_empty() && self.words.iter().all(direct)) {
             return Some(Match::Direct);
         }
-        let anywhere = |word: &String| direct(word) || addresses.contains(word);
-        (!self.words.is_empty() && self.words.iter().all(anywhere)).then_some(Match::Address)
+        let anywhere = |word: &String| direct(word) || details.contains(word);
+        (!self.words.is_empty() && self.words.iter().all(anywhere)).then_some(Match::Detail)
     }
 }
 
@@ -136,17 +142,27 @@ mod tests {
     fn a_place_finds_who_lives_there_after_the_names() {
         let anna = "FN:Anna Vogt\nADR;TYPE=HOME:;;Paulstra\u{df}e 4;K\u{f6}ln;;50667;Deutschland\n";
         for (query, expected) in [
-            ("koln", Some(Match::Address)),
-            ("anna K\u{f6}ln", Some(Match::Address)),
-            ("50667", Some(Match::Address)),
-            ("paul", Some(Match::Address)),
+            ("koln", Some(Match::Detail)),
+            ("anna K\u{f6}ln", Some(Match::Detail)),
+            ("50667", Some(Match::Detail)),
+            ("paul", Some(Match::Detail)),
             ("vogt", Some(Match::Direct)),
             ("bonn", None),
             ("home", None),
         ] {
             assert_eq!(Query::new(query).matches(anna), expected, "{query}");
         }
-        assert!(Match::Direct < Match::Address);
+        assert!(Match::Direct < Match::Detail);
+    }
+
+    #[test]
+    fn a_job_or_a_note_finds_who_does_it() {
+        let sunny = "FN:Sunny Repairs\nTITLE:Plumber\nROLE:Owner\nNOTE:Heating\\, and\\nboilers\n";
+        for query in ["heating", "plumber", "owner", "boilers sunny"] {
+            assert_eq!(Query::new(query).matches(sunny), Some(Match::Detail));
+        }
+        assert_eq!(SEARCH_PROPERTIES[DIRECT], "ADR");
+        assert_eq!(SEARCH_PROPERTIES[NOTE], "NOTE");
     }
 
     #[test]

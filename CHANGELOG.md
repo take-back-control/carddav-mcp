@@ -12,6 +12,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Changed
 
+- `search_contacts` also searches job titles, roles and notes, so "heating" finds the plumber whose note says so. These come after the matches by name.
+- A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
 - `search_contacts` also finds a town, street, postcode or country. Contacts found only by address come after those found by name, email, phone or organisation.
 - An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.

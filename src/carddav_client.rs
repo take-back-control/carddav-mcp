@@ -27,7 +27,7 @@ use tracing::{debug, warn};
 use std::fmt::Write as _;
 
 use crate::birthday_scan::SCAN_VERSION;
-use crate::contact_search::{Match, Query, SEARCH_PROPERTIES};
+use crate::contact_search::{DIRECT, Match, NOTE, Query, SEARCH_PROPERTIES};
 use crate::upstream;
 use crate::vcard::Version;
 
@@ -132,6 +132,11 @@ fn search_body(address_data: &str, filter: &str) -> String {
   {filter}
 </card:addressbook-query>"#
     )
+}
+
+/// Whether the server left something out because of its size.
+fn is_cut(item: &ParsedDavResponse) -> bool {
+    item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16())
 }
 
 /// The search left to the server.
@@ -836,7 +841,7 @@ impl CardDavClient {
 
     /// Search address books and fetch the first `limit` matches, rendered in
     /// `version` when one is given: first those by name, email, phone or
-    /// organisation, then those by address, each in the order of the books and
+    /// organisation, then those by address, job or note, each in the order of the books and
     /// hrefs. The flag is false when there are more matches, or may be because
     /// a book is too large to compare every card, or, with `skip_unreadable`,
     /// because one could not be read.
@@ -905,6 +910,31 @@ impl CardDavClient {
         Ok((contacts, complete))
     }
 
+    /// These properties of every card in one book. The flag is false when the
+    /// answer is too large to have them all.
+    async fn scan(
+        &self,
+        token: &str,
+        addressbook_href: &str,
+        properties: &[&str],
+    ) -> Result<(Vec<(String, String)>, bool), CardDavError> {
+        let fields = search_body(
+            &partial_address_data_element(properties, SCAN_VERSION),
+            "<card:filter/>",
+        );
+        let answered = match self.report(token, addressbook_href, &fields).await {
+            Err(CardDavError::TooLarge) => return Ok((Vec::new(), false)),
+            answered => answered?,
+        };
+        let complete = !answered.iter().any(is_cut);
+        let cards = answered
+            .into_iter()
+            .filter(|item| !is_cut(item))
+            .filter_map(|item| Some((item.href?, item.address_data?)))
+            .collect();
+        Ok((cards, complete))
+    }
+
     /// The hrefs of all matches in one book, each once.
     async fn matches_in(
         &self,
@@ -912,44 +942,38 @@ impl CardDavClient {
         addressbook_href: &str,
         query: &str,
     ) -> Result<(BTreeMap<String, Match>, bool), CardDavError> {
-        // The searched fields of every card, compared here. What a book too
-        // large for that leaves out is left to the server's own, coarser
-        // search.
-        let fields = search_body(
-            &partial_address_data_element(SEARCH_PROPERTIES, SCAN_VERSION),
-            "<card:filter/>",
-        );
-        let cut = |item: &ParsedDavResponse| {
-            item.truncated || item.status == Some(StatusCode::INSUFFICIENT_STORAGE.as_u16())
-        };
-        let (scanned, complete) = match self.report(token, addressbook_href, &fields).await {
-            Err(CardDavError::TooLarge) => (Vec::new(), false),
-            answered => {
-                let scanned = answered?;
-                let complete = !scanned.iter().any(cut);
-                (scanned, complete)
-            }
-        };
+        // The searched fields of every card, compared here. Long notes can make
+        // a book too large for that: then again without them. What is left out
+        // goes to the server's own, coarser search.
         let wanted = Query::new(query);
-        let mut found: BTreeMap<String, Match> = scanned
-            .into_iter()
-            .filter(|item| !cut(item))
-            .filter_map(|item| Some((item.href?, wanted.matches(&item.address_data?)?)))
-            .collect();
-        if !complete {
-            for (properties, kind) in [
-                (
-                    &SEARCH_PROPERTIES[..SEARCH_PROPERTIES.len() - 1],
-                    Match::Direct,
-                ),
-                (&["ADR"][..], Match::Address),
-            ] {
-                let body = search_body("", &server_filter(properties, query));
-                let answered = self.report(token, addressbook_href, &body).await?;
-                for href in answered.into_iter().filter(|item| !cut(item)) {
-                    if let Some(href) = href.href {
-                        found.entry(href).or_insert(kind);
-                    }
+        let mut found = BTreeMap::new();
+        let mut left = SEARCH_PROPERTIES.len();
+        for properties in [SEARCH_PROPERTIES, &SEARCH_PROPERTIES[..NOTE]] {
+            let (cards, complete) = self.scan(token, addressbook_href, properties).await?;
+            for (href, card) in cards {
+                if let Some(kind) = wanted.matches(&card) {
+                    found.insert(href, kind);
+                }
+            }
+            if complete {
+                left = SEARCH_PROPERTIES.len() - properties.len();
+                break;
+            }
+        }
+        let complete = left == 0;
+        let from = SEARCH_PROPERTIES.len() - left;
+        for (properties, kind) in [
+            (from..DIRECT, Match::Direct),
+            (from.max(DIRECT)..SEARCH_PROPERTIES.len(), Match::Detail),
+        ] {
+            if properties.is_empty() {
+                continue;
+            }
+            let body = search_body("", &server_filter(&SEARCH_PROPERTIES[properties], query));
+            let answered = self.report(token, addressbook_href, &body).await?;
+            for href in answered.into_iter().filter(|item| !is_cut(item)) {
+                if let Some(href) = href.href {
+                    found.entry(href).or_insert(kind);
                 }
             }
         }
@@ -1924,13 +1948,13 @@ mod tests {
     #[tokio::test]
     async fn a_search_fetches_only_the_cards_within_the_limit() {
         let fake = FakeStalwart::start(Version::V3, true).await;
-        let note = "x".repeat(3000);
+        let photo = "x".repeat(3000);
         for name in ["c", "a", "b"] {
             fake.with(|state| {
                 state.seed(
                     &format!("/dav/card/u/default/{name}.vcf"),
                     &format!(
-                        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{name}\r\nFN:Ada\r\nN:;Ada;;;\r\nNOTE:{note}\r\nEND:VCARD\r\n"
+                        "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{name}\r\nFN:Ada\r\nN:;Ada;;;\r\nPHOTO:{photo}\r\nEND:VCARD\r\n"
                     ),
                 )
             });
@@ -1969,6 +1993,30 @@ mod tests {
                 .count()
         };
         assert_eq!(reports().await, 4);
+    }
+
+    #[tokio::test]
+    async fn long_notes_do_not_make_the_search_by_name_coarser() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let note = "x".repeat(3000);
+        for (id, name) in [("a", "Johanna"), ("b", "Paul"), ("c", "Marta")] {
+            fake.with(|state| {
+                state.seed(
+                    &format!("/dav/card/u/default/{id}.vcf"),
+                    &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{id}\r\nFN:{name}\r\nN:;{name};;;\r\nNOTE:{note}\r\nEND:VCARD\r\n"),
+                )
+            });
+        }
+        let client = CardDavClient::new(&fake.server.uri(), None, 5000).unwrap();
+        let (found, complete) = client
+            .matches_in("t", "/dav/card/u/default/", "hanna")
+            .await
+            .unwrap();
+        // The fake server finds every card, whatever the filter says.
+        let direct = found.iter().filter(|(_, kind)| **kind == Match::Direct);
+        let direct: Vec<_> = direct.map(|(href, _)| href.as_str()).collect();
+        assert_eq!(direct, ["/dav/card/u/default/a.vcf"]);
+        assert!(!complete);
     }
 
     #[tokio::test]
