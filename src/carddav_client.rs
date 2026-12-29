@@ -969,7 +969,8 @@ impl CardDavClient {
             if properties.is_empty() {
                 continue;
             }
-            let body = search_body("", &server_filter(&SEARCH_PROPERTIES[properties], query));
+            let properties = wanted.asked_of_server(&SEARCH_PROPERTIES[properties]);
+            let body = search_body("", &server_filter(&properties, query));
             let answered = self.report(token, addressbook_href, &body).await?;
             for href in answered.into_iter().filter(|item| !is_cut(item)) {
                 if let Some(href) = href.href {

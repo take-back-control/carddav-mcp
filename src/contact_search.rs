@@ -65,6 +65,17 @@ impl Query {
         }
     }
 
+    /// The fields to ask the server for: it finds parts of a member's `uid` as
+    /// well, and "ada" is in many. Only for one word as long as a `uid`.
+    pub fn asked_of_server(&self, properties: &[&'static str]) -> Vec<&'static str> {
+        let uid = self.words.len() == 1 && self.uid.len() >= 16;
+        properties
+            .iter()
+            .copied()
+            .filter(|name| uid || !["MEMBER", apple::MEMBER].contains(name))
+            .collect()
+    }
+
     /// Reads the card line by line, so a card that does not parse because of
     /// one bad name is still found.
     pub fn matches(&self, card: &str) -> Option<Match> {
@@ -201,6 +212,19 @@ mod tests {
             ] {
                 assert_eq!(Query::new(query).matches(&group), expected, "{query}");
             }
+        }
+    }
+
+    #[test]
+    fn the_server_looks_for_members_only_with_a_whole_uid() {
+        let asked = |query: &str| {
+            Query::new(query)
+                .asked_of_server(&SEARCH_PROPERTIES[DIRECT..])
+                .contains(&"MEMBER")
+        };
+        assert!(asked("urn:uuid:7f3a11aa-0000-4000-8000-1234567890ab"));
+        for query in ["ada", "4917123", "anna schneider-weissenberg"] {
+            assert!(!asked(query), "{query}");
         }
     }
 
