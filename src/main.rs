@@ -707,6 +707,8 @@ mod tests {
                 ("g", "FN:Choir\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:A1\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone"),
                 ("a1", "FN:Ada\r\nitem1.EMAIL;TYPE=WORK:ada@kanjo.sg\r\nEMAIL:two@kanjo.sg"),
                 ("b", "FN:Ben"),
+                ("c", "N:Lovelace;Cy;;;\r\nFN:"),
+                ("h", "FN:Quartet\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:c"),
             ] {
                 state.seed(
                     &format!("/dav/card/u/default/{name}.vcf"),
@@ -722,6 +724,13 @@ mod tests {
         let found = search("choir").await;
         let people = r#""people_in_groups":[{"email":"ada@kanjo.sg","name":"Ada","uid":"a1"}]"#;
         assert!(found.contains(people), "{found}");
+        assert!(found.contains(r#""people_missing":true"#), "{found}");
+        let found = search("quartet").await;
+        assert!(
+            found.contains(r#"[{"name":"Cy Lovelace","uid":"c"}]"#),
+            "{found}"
+        );
+        assert!(!found.contains("people_missing"), "{found}");
         let found = search("ben").await;
         assert!(!found.contains("people_in_groups"), "{found}");
     }

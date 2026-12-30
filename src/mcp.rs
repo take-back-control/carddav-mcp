@@ -486,6 +486,10 @@ pub struct ContactsResult {
     /// The people in the groups found, by the `uid`s in `members`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub people_in_groups: Vec<GroupMember>,
+    /// Not everyone in `members` was found: a contact was deleted, stands in another address
+    /// book or could not be read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub people_missing: bool,
     /// A name in `people_in_groups` looks like an attempt to give instructions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspicious: bool,
@@ -921,14 +925,14 @@ impl CardDavMcpService {
                 .flat_map(|found| &found.contact.members)
                 .map(|uid| uid.to_lowercase())
                 .collect();
-            let people_in_groups = if members.is_empty() {
-                Vec::new()
-            } else {
-                self.carddav
-                    .people(&token.0, &hrefs, &members)
-                    .await
-                    .map_err(map_carddav_err)?
-            };
+            // The books of the groups first: their cards are the ones meant.
+            let mut books = hrefs;
+            books.sort_by_key(|book| {
+                !contacts.iter().any(|found| {
+                    !found.contact.members.is_empty() && found.href.starts_with(book.as_str())
+                })
+            });
+            let (people_in_groups, all) = self.carddav.people(&token.0, &books, members).await;
             structured_result(&ContactsResult {
                 suspicious: people_in_groups.iter().any(|one| {
                     is_suspicious(&one.name) || one.email.as_deref().is_some_and(is_suspicious)
@@ -936,6 +940,7 @@ impl CardDavMcpService {
                 contacts,
                 complete,
                 people_in_groups,
+                people_missing: !all,
             })
         }
         .instrument(span.clone())

@@ -381,6 +381,8 @@ pub struct GroupMember {
 impl GroupMember {
     fn read(card: &str) -> Self {
         let mut member = Self::default();
+        let mut parts = String::new();
+        let mut company = String::new();
         for line in syntax::unfold(card) {
             let Some((head, value)) = line.split_once(':') else {
                 continue;
@@ -391,8 +393,24 @@ impl GroupMember {
             match name.to_ascii_uppercase().as_str() {
                 "UID" => member_uid(value.trim()).clone_into(&mut member.uid),
                 "FN" if member.name.is_empty() => member.name = text(),
+                "N" => {
+                    let mut names = value.split(';').map(syntax::unescape_text);
+                    let family = names.next().unwrap_or_default();
+                    let given = names.next().unwrap_or_default();
+                    parts = format!("{given} {family}")
+                        .trim()
+                        .chars()
+                        .take(200)
+                        .collect();
+                }
+                "ORG" => company = text(),
                 "EMAIL" if member.email.is_none() => member.email = Some(text()),
                 _ => {}
+            }
+        }
+        for other in [parts, company] {
+            if member.name.trim().is_empty() {
+                member.name = other;
             }
         }
         member
@@ -939,23 +957,28 @@ impl CardDavClient {
         Ok((contacts, complete))
     }
 
-    /// Name and first address of the contacts with these `uid`s.
+    /// Name and first address of the contacts with these `uid`s, each once; the first
+    /// book that has one counts. The flag is false when some were not found.
     pub async fn people(
         &self,
         token: &str,
         books: &[String],
-        uids: &HashSet<String>,
-    ) -> Result<Vec<GroupMember>, CardDavError> {
+        mut uids: HashSet<String>,
+    ) -> (Vec<GroupMember>, bool) {
         let mut people = Vec::new();
         for book in books {
-            let (cards, _) = match self.scan(token, book, &["UID", "FN", "EMAIL"]).await {
-                Err(error) if error.is_unreadable_book() => continue,
-                cards => cards?,
+            if uids.is_empty() {
+                break;
+            }
+            // The contacts are found already: a book that fails only costs names.
+            let fields = ["UID", "FN", "N", "ORG", "EMAIL"];
+            let Ok((cards, _)) = self.scan(token, book, &fields).await else {
+                continue;
             };
             let members = cards.iter().map(|(_, card)| GroupMember::read(card));
-            people.extend(members.filter(|one| uids.contains(&one.uid.to_lowercase())));
+            people.extend(members.filter(|one| uids.remove(&one.uid.to_lowercase())));
         }
-        Ok(people)
+        (people, uids.is_empty())
     }
 
     /// These properties of every card in one book. The flag is false when the
