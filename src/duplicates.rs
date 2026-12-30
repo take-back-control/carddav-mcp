@@ -4,7 +4,7 @@
 //! address or phone number and their names fit each other. Families and offices share a number
 //! under different names, so a shared number alone is not enough.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
@@ -39,7 +39,10 @@ const MIN_PHONE_DIGITS: usize = 7;
 /// Two syllables are a Korean first name; the family name makes it three.
 const MIN_HANGUL_SYLLABLES: usize = 3;
 
-const TITLES: &[&str] = &["dr", "prof", "mr", "mrs", "ms", "herr", "frau", "ing"];
+const TITLES: &[&str] = &[
+    "dr", "prof", "mr", "mrs", "ms", "herr", "frau", "ing", "dipl", "med", "phil", "jur", "rer",
+    "nat",
+];
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -74,8 +77,8 @@ pub struct DuplicateContact {
     /// something else.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspicious: bool,
-    /// Present when others in the group share an address or number, but this contact shares only
-    /// the name with them: it can be another person.
+    /// Present when only the name links this contact to those of the group without this mark, who
+    /// share an address or number: it can be another person.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub by_name_only: bool,
 }
@@ -195,35 +198,74 @@ fn words(name: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Whether a name says enough to compare by it alone: two written-out words, or a Chinese, Japanese or
-/// Korean name written without a space. `Anne-Marie` is one word here.
+/// Chinese and Japanese characters, and the parts of a Korean syllable that `fold` makes. Their
+/// names are written with and without a space, and one character is a whole name, no initial.
+const fn is_east_asian(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3005}' | '\u{3040}'..='\u{30ff}'
+        | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+}
+
+/// A name as it is compared.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Name {
+    words: BTreeSet<String>,
+    /// `Mr. Tan` and `Mrs. Tan` are two people.
+    woman: Option<bool>,
+}
+
+impl Name {
+    /// Reads a name that went through `fold`.
+    fn new(folded: &str) -> Self {
+        let mut words = words(folded);
+        let mut letters = folded.chars().filter(|c| c.is_alphanumeric()).peekable();
+        if letters.peek().is_some() && letters.all(is_east_asian) {
+            words = BTreeSet::from([folded.chars().filter(|&c| is_east_asian(c)).collect()]);
+        }
+        let woman = folded
+            .split(|c: char| !c.is_alphanumeric())
+            .find_map(|word| match word {
+                "mr" | "herr" => Some(false),
+                "mrs" | "ms" | "frau" => Some(true),
+                _ => None,
+            });
+        Self { words, woman }
+    }
+
+    /// `Anna`, `A. Tan` and `Anna Maria Tan` fit `Anna Tan`; `Ben Tan` does not. No name fits all.
+    fn fits(&self, other: &Self) -> bool {
+        if self.woman.is_some_and(|woman| other.woman == Some(!woman)) {
+            return false;
+        }
+        let (a, b) = (&self.words, &other.words);
+        let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        // Each word stands for one word only: the `T.` of `T. Tan` is not the `Tan` of `Anna Tan`.
+        let mut left: Vec<&String> = long.difference(short).collect();
+        let initial = |x: &str, y: &str| {
+            x.chars().count() == 1 && !x.contains(is_east_asian) && y.starts_with(x)
+        };
+        short.difference(long).all(|word| {
+            left.iter()
+                .position(|other| initial(word, other) || initial(other, word))
+                .map(|at| left.swap_remove(at))
+                .is_some()
+        })
+    }
+}
+
+/// Whether a name says enough to compare by it alone: two written-out words, or a Chinese, Japanese
+/// or Korean name written without a space. `Anne-Marie` is one word here.
 fn is_full_name(name: &str) -> bool {
-    let words: Vec<BTreeSet<String>> = name
-        .split(|c: char| c.is_whitespace() || ",._·・".contains(c))
-        .map(words)
-        .filter(|part| !part.is_empty())
-        .collect();
     // `J.R.` and `A. Tan` can be many people.
-    let long = |part: &BTreeSet<String>| part.iter().any(|word| word.chars().count() > 1);
+    let long = |word: &String| word.chars().count() > 1 || word.contains(is_east_asian);
+    let written = name
+        .split(|c: char| c.is_whitespace() || ",._·・".contains(c))
+        .filter(|part| words(part).iter().any(long))
+        .count();
     let count = |wanted: fn(char) -> bool| name.chars().filter(|&c| wanted(c)).count();
-    words.iter().filter(|part| long(part)).count() > 1
+    written > 1
         || count(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')) > 1
         // `fold` takes a syllable apart; each begins with one of these.
         || count(|c| matches!(c, '\u{1100}'..='\u{1112}')) >= MIN_HANGUL_SYLLABLES
-}
-
-/// `Anna`, `A. Tan` and `Anna Maria Tan` fit `Anna Tan`; `Ben Tan` does not. No name fits all.
-fn names_fit(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    // Each word stands for one word only: the `T.` of `T. Tan` is not the `Tan` of `Anna Tan`.
-    let mut left: Vec<&String> = long.difference(short).collect();
-    let initial = |x: &str, y: &str| x.chars().count() == 1 && y.starts_with(x);
-    short.difference(long).all(|word| {
-        left.iter()
-            .position(|other| initial(word, other) || initial(other, word))
-            .map(|at| left.swap_remove(at))
-            .is_some()
-    })
 }
 
 /// The contact that stands for the group of `i`.
@@ -242,13 +284,13 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
 fn sharing(
     holders: &BTreeSet<usize>,
     around: &BTreeSet<usize>,
-    names: &[BTreeSet<String>],
+    names: &[Name],
     common: Common,
 ) -> Vec<(Common, usize, usize)> {
     if around.len() > MAX_SHARING {
         return Vec::new();
     }
-    let fits = |a: usize, b: usize| names_fit(&names[a], &names[b]);
+    let fits = |a: usize, b: usize| names[a].fits(&names[b]);
     let clear: BTreeSet<usize> = holders
         .iter()
         .copied()
@@ -256,7 +298,9 @@ fn sharing(
             let fuller: Vec<usize> = around
                 .iter()
                 .copied()
-                .filter(|&other| fits(card, other) && !names[other].is_subset(&names[card]))
+                .filter(|&other| {
+                    fits(card, other) && !names[other].words.is_subset(&names[card].words)
+                })
                 .collect();
             fuller.iter().all(|&a| fuller.iter().all(|&b| fits(a, b)))
         })
@@ -265,7 +309,7 @@ fn sharing(
     for (n, &a) in holders.iter().enumerate() {
         for &b in holders.iter().skip(n + 1) {
             // Two cards with one and the same name need no other card to compare with.
-            let equal = names[a] == names[b] && !names[a].is_empty();
+            let equal = names[a] == names[b] && !names[a].words.is_empty();
             if equal || (clear.contains(&a) && clear.contains(&b) && fits(a, b)) {
                 pairs.push((common, a, b));
             }
@@ -277,7 +321,7 @@ fn sharing(
 /// The pairs of `sharing` among all numbers.
 fn sharing_phone(
     by_phone: &HashMap<String, BTreeSet<usize>>,
-    names: &[BTreeSet<String>],
+    names: &[Name],
 ) -> Vec<(Common, usize, usize)> {
     let mut pairs = Vec::new();
     // `+49 171 2345678` and `0171 2345678`: the same but for a country code.
@@ -307,18 +351,50 @@ fn sharing_phone(
     pairs
 }
 
+/// The contacts that only the name links to the largest part of their group that shares addresses
+/// or numbers.
+fn by_name_only(pairs: &[(Common, usize, usize)], parents: &mut [usize]) -> BTreeSet<usize> {
+    let mut linked: Vec<usize> = (0..parents.len()).collect();
+    for &(common, a, b) in pairs {
+        if common != Common::Name && root(parents, a) == root(parents, b) {
+            let (a, b) = (root(&mut linked, a), root(&mut linked, b));
+            linked[a.max(b)] = a.min(b);
+        }
+    }
+    let mut parts: BTreeMap<usize, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
+    for i in 0..linked.len() {
+        let (group, part) = (root(parents, i), root(&mut linked, i));
+        let group = parts.entry(group).or_default();
+        group.entry(part).or_default().push(i);
+    }
+    let mut others = BTreeSet::new();
+    for group in parts.into_values() {
+        // Of two equal parts the first.
+        let largest = group
+            .iter()
+            .max_by_key(|(first, part)| (part.len(), std::cmp::Reverse(**first)))
+            .map(|(&first, _)| first);
+        for (first, part) in group {
+            if Some(first) != largest {
+                others.extend(part);
+            }
+        }
+    }
+    others
+}
+
 fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     let folded: Vec<String> = contacts
         .iter()
         .map(|contact| fold(contact.full_name.as_deref().unwrap_or_default()))
         .collect();
-    let names: Vec<BTreeSet<String>> = folded.iter().map(|name| words(name)).collect();
+    let names: Vec<Name> = folded.iter().map(|name| Name::new(name)).collect();
     let mut by_name: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
     let mut by_email: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (i, contact) in contacts.iter().enumerate() {
         if is_full_name(&folded[i]) {
-            by_name.entry(&names[i]).or_default().push(i);
+            by_name.entry(&names[i].words).or_default().push(i);
         }
         for email in contact.emails.iter().filter(|email| email.contains('@')) {
             let email = email.trim().to_lowercase();
@@ -345,14 +421,13 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     let mut parents: Vec<usize> = (0..contacts.len()).collect();
     // The different names in each group. All of them must fit, or `Anna` would join
     // `Anna Tan` to `Anna Lim`.
-    let mut known: Vec<BTreeSet<&BTreeSet<String>>> =
-        names.iter().map(|name| BTreeSet::from([name])).collect();
+    let mut known: Vec<BTreeSet<&Name>> = names.iter().map(|name| BTreeSet::from([name])).collect();
     let mut same: HashMap<usize, BTreeSet<Common>> = HashMap::new();
     for &(common, a, b) in &pairs {
         let (a, b) = (root(&mut parents, a), root(&mut parents, b));
         let (first, second) = (a.min(b), a.max(b));
         if first != second {
-            let fits = |name| known[second].iter().all(|other| names_fit(name, other));
+            let fits = |name: &Name| known[second].iter().all(|other| name.fits(other));
             if !known[first].iter().all(|name| fits(name)) {
                 continue;
             }
@@ -364,17 +439,13 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         }
         same.entry(first).or_default().insert(common);
     }
-    let mut sure = BTreeSet::new();
-    for (common, a, b) in pairs {
-        if common != Common::Name && root(&mut parents, a) == root(&mut parents, b) {
-            sure.extend([a, b]);
-        }
-    }
+    let by_name_only = by_name_only(&pairs, &mut parents);
     let mut members: HashMap<usize, Vec<DuplicateContact>> = HashMap::new();
     for (i, mut contact) in contacts.into_iter().enumerate() {
         let root = root(&mut parents, i);
         if let Some(same) = same.get(&root) {
-            contact.by_name_only = !sure.contains(&i) && same.iter().any(|&c| c != Common::Name);
+            contact.by_name_only =
+                by_name_only.contains(&i) && same.iter().any(|&c| c != Common::Name);
             members.entry(root).or_default().push(contact);
         }
     }
@@ -579,6 +650,60 @@ mod tests {
             marks(&[contacts[0].clone(), contacts[2].clone()]),
             [false, false]
         );
+    }
+
+    #[test]
+    fn two_pairs_with_one_name_are_told_apart() {
+        let contacts = ["a@x.test", "a@x.test", "b@x.test", "b@x.test"]
+            .map(|email| person("Anna Tan", email, ""));
+        let group = groups(contacts.to_vec()).remove(0);
+        let marks: Vec<bool> = group.contacts.iter().map(|c| c.by_name_only).collect();
+        assert_eq!(marks, [false, false, true, true]);
+    }
+
+    #[test]
+    fn east_asian_names_match_with_and_without_a_space() {
+        for (a, b) in [
+            ("山田 太郎", "山田太郎"),
+            ("王 小明", "王小明"),
+            ("김 민수", "김민수"),
+            ("林 さくら", "林 さくら"),
+            ("Anna 李", "李 Anna"),
+        ] {
+            assert!(are_same(&person(a, "", ""), &person(b, "", "")), "{a}");
+        }
+        let family = "+65 6123 4567";
+        for (a, b) in [("王 小红", "王小明"), ("김 민수", "김지은")] {
+            assert!(
+                !are_same(&person(a, "", family), &person(b, "", family)),
+                "{a}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_is_no_word_but_tells_a_couple_apart() {
+        let family = "+65 6123 4567";
+        for (a, b) in [("Mr. Tan", "Mrs. Tan"), ("Herr Müller", "Frau Müller")] {
+            assert!(
+                !are_same(&person(a, "", family), &person(b, "", family)),
+                "{a}"
+            );
+            assert!(
+                are_same(&person(a, "", family), &person(a, "", family)),
+                "{a}"
+            );
+        }
+        for name in ["Dr. med. Müller", "Dipl.-Ing. Müller"] {
+            assert!(!are_same(
+                &person(name, "a@x.test", ""),
+                &person(name, "b@x.test", "")
+            ));
+        }
+        assert!(are_same(
+            &person("Mr. Ben Tan", "", ""),
+            &person("Ben Tan", "", "")
+        ));
     }
 
     #[test]
