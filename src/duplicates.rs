@@ -184,7 +184,8 @@ fn contact(href: String, card: &VCard, address_book: Option<String>) -> Option<D
 fn words(name: &str) -> BTreeSet<String> {
     // A tone mark or a vowel sign belongs to its letter, as in Thai.
     name.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
-        .filter(|word| !word.is_empty() && !TITLES.contains(word))
+        // A heart ends in a mark too, without a letter.
+        .filter(|word| word.contains(char::is_alphanumeric) && !TITLES.contains(word))
         .map(str::to_owned)
         .collect()
 }
@@ -192,12 +193,15 @@ fn words(name: &str) -> BTreeSet<String> {
 /// Whether a name says enough to compare by it alone: two words, or a Chinese, Japanese or
 /// Korean name written without a space. `Anne-Marie` is one word here.
 fn is_full_name(name: &str) -> bool {
-    let words = name
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|part| !words(part).is_empty())
-        .count();
+    let words: Vec<BTreeSet<String>> = name
+        .split(|c: char| c.is_whitespace() || ",._·・".contains(c))
+        .map(words)
+        .filter(|part| !part.is_empty())
+        .collect();
+    // `J.R.` is two initials and no full name.
+    let long = |part: &BTreeSet<String>| part.iter().any(|word| word.chars().count() > 1);
     let count = |wanted: fn(char) -> bool| name.chars().filter(|&c| wanted(c)).count();
-    words > 1
+    (words.len() > 1 && words.iter().any(long))
         || count(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')) > 1
         // `fold` takes a syllable apart; each begins with one of these.
         || count(|c| matches!(c, '\u{1100}'..='\u{1112}')) >= MIN_HANGUL_SYLLABLES
@@ -224,22 +228,36 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// The pairs among the holders of one address or number that are likely one person. A card that
-/// fits two people who do not fit each other, such as `Tan` beside `Anna Tan` and `Ben Tan`, says
-/// nothing about either.
+/// The pairs among the holders of one address or number that are likely one person. `around` are
+/// all who have it in any form. A card that fits two of them who do not fit each other, such as
+/// `Tan` beside `Anna Tan` and `Ben Tan`, says nothing about either. `Anna Tan` beside `Anna` and
+/// `Tan` is no such card: it says more than they do.
 fn sharing(
     holders: &BTreeSet<usize>,
+    around: &BTreeSet<usize>,
     names: &[BTreeSet<String>],
     common: Common,
 ) -> Vec<(Common, usize, usize)> {
-    if holders.len() > MAX_SHARING {
+    if around.len() > MAX_SHARING {
         return Vec::new();
     }
     let fits = |a: usize, b: usize| names_fit(&names[a], &names[b]);
+    let clear: Vec<usize> = holders
+        .iter()
+        .copied()
+        .filter(|&card| {
+            let fuller: Vec<usize> = around
+                .iter()
+                .copied()
+                .filter(|&other| fits(card, other) && !names[other].is_subset(&names[card]))
+                .collect();
+            fuller.iter().all(|&a| fuller.iter().all(|&b| fits(a, b)))
+        })
+        .collect();
     let mut pairs = Vec::new();
-    for (n, &a) in holders.iter().enumerate() {
-        for &b in holders.iter().skip(n + 1) {
-            if fits(a, b) && holders.iter().all(|&c| fits(a, c) == fits(b, c)) {
+    for (n, &a) in clear.iter().enumerate() {
+        for &b in clear.iter().skip(n + 1) {
+            if fits(a, b) {
                 pairs.push((common, a, b));
             }
         }
@@ -276,15 +294,31 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         pairs.extend(same.windows(2).map(|two| (Common::Name, two[0], two[1])));
     }
     for holders in by_email.values() {
-        pairs.extend(sharing(holders, &names, Common::Email));
+        pairs.extend(sharing(holders, holders, &names, Common::Email));
+    }
+    // `+49 171 2345678` and `0171 2345678`: the same but for a country code.
+    let shorter = |number: &str| -> Vec<String> {
+        (1..=3)
+            .filter_map(|code| number.get(code..))
+            .filter(|short| by_phone.contains_key(*short))
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut around = by_phone.clone();
+    for (number, holders) in &by_phone {
+        for short in shorter(number) {
+            if let Some(all) = around.get_mut(&short) {
+                all.extend(holders);
+            }
+        }
     }
     for (number, holders) in &by_phone {
-        // `+49 171 2345678` and `0171 2345678`: the same but for a country code.
-        let mut holders = holders.clone();
-        for short in (1..=3).filter_map(|code| number.get(code..)) {
-            holders.extend(by_phone.get(short).into_iter().flatten());
+        let (mut holders, mut all) = (holders.clone(), around[number].clone());
+        for short in shorter(number) {
+            holders.extend(&by_phone[&short]);
+            all.extend(&around[&short]);
         }
-        pairs.extend(sharing(&holders, &names, Common::Phone));
+        pairs.extend(sharing(&holders, &all, &names, Common::Phone));
     }
     // The same answer each time, whatever the order of the maps: names first.
     pairs.sort_unstable_by_key(|&(common, a, b)| (std::cmp::Reverse(common), a, b));
@@ -448,6 +482,11 @@ mod tests {
                 person(vague, "", family),
             ];
             assert!(found(&contacts).is_empty(), "{vague}");
+            // Nor when the family writes its number in two ways.
+            let mut contacts = contacts;
+            contacts[1].phones = vec!["6123 4567".to_owned()];
+            contacts[2].phones = vec!["6123 4567".to_owned()];
+            assert!(found(&contacts).is_empty(), "{vague}");
         }
         // Nor over two different addresses: `Anna` stays with the first.
         let contacts = [
@@ -458,6 +497,35 @@ mod tests {
         let groups = found(&contacts);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].0, ["Anna Tan", "Anna"]);
+    }
+
+    #[test]
+    fn a_full_card_joins_the_short_ones_it_covers() {
+        let same = |names: [&str; 3]| {
+            let contacts = names.map(|name| person(name, "a@x.test", ""));
+            found(&contacts)
+                .into_iter()
+                .map(|group| group.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(same(["Anna Tan", "Anna", "Tan"]), [["Anna Tan", "Anna"]]);
+        assert_eq!(
+            same(["Anna Tan", "Anna Lim", "Anna Tan Lim"]),
+            [["Anna Tan", "Anna Tan Lim"]]
+        );
+    }
+
+    #[test]
+    fn signs_in_a_name_are_no_words() {
+        let twice = |name: &str, other: &str, email: &str, second: &str| {
+            !found(&[person(name, email, ""), person(other, second, "")]).is_empty()
+        };
+        assert!(twice("Anna Tan ❤️", "Anna Tan", "", ""));
+        assert!(twice("Anna ❤️", "Anna Tan", "a@x.test", "a@x.test"));
+        assert!(!twice("Anna ❤️", "Anna ❤️", "a@x.test", "b@x.test"));
+        assert!(twice("ジョン・スミス", "ジョン・スミス", "", ""));
+        assert!(twice("Anna.Tan", "Anna.Tan", "", ""));
+        assert!(!twice("J.R.", "J.R.", "", ""));
     }
 
     #[test]
