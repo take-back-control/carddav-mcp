@@ -820,7 +820,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Find contacts that are likely the same person, in one or all address books: the same full name, or a common email or phone and names that fit. People who only share a number, such as a family, are not listed. Changes nothing. To merge, ask the user first, then add what is missing to one with `update_contact` and remove the other with `delete_contact`; `get_contact` shows what each holds.",
+        description = "Find contacts that are likely the same person, in one or all address books: the same full name, or a common email or phone and names that fit. With a common email, a name in Latin letters and one in another script are listed too, as they cannot be compared. People who only share a number, such as a family, are not listed. Changes nothing. To merge, ask the user first, then add what is missing to one with `update_contact` and remove the other with `delete_contact`; `get_contact` shows what each holds.",
         annotations(
             title = "Find duplicate contacts",
             read_only_hint = true,
@@ -867,7 +867,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. It finds the letters you give, not other forms of a word: `allerg` finds both allergy and allergic. The `uid` of a contact finds the groups it is in, and with a group come the names and addresses of its people. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation, postal address, job, category or note in one or all address books; those found only by address, job, category or note come last. It finds the letters you give, not other forms of a word: `allerg` finds both allergy and allergic. Names are not translated between scripts: when `Papadopoulou` finds nobody, try `Παπαδοπούλου`. The `uid` of a contact finds the groups it is in, and with a group come the names and addresses of its people. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,

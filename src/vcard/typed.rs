@@ -977,6 +977,7 @@ pub struct ContactPatch {
     pub name_prefixes: Patch<String>,
     #[serde(default)]
     pub name_suffixes: Patch<String>,
+    /// Also for the whole name in another script, so that a search finds it.
     #[serde(default)]
     pub nicknames: Patch<Vec<String>>,
     /// Each is a text or `{value, types, preferred, label}`, with types such as `home` or `work`.
@@ -1032,7 +1033,9 @@ pub struct ContactPatch {
     pub photo: Patch<Media>,
     /// Any other property by name, such as an Instagram profile: `{"name": "X-SOCIALPROFILE",
     /// "params": {"TYPE": ["instagram"]}, "value": "https://www.instagram.com/ada"}`. Replaces all
-    /// stored ones of that name. Not for what a field above holds.
+    /// stored ones of that name. Not for what a field above holds. Apple devices show and sort by
+    /// how a name is said in `X-PHONETIC-FIRST-NAME` and `X-PHONETIC-LAST-NAME`, and have the
+    /// former family name in `X-MAIDENNAME`; a search finds all three.
     #[serde(default)]
     pub set_properties: Vec<PropertyView>,
     /// Property names to remove, such as `["X-SOCIALPROFILE", "TZ"]`.

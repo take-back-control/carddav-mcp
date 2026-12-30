@@ -2,7 +2,8 @@
 //!
 //! Two contacts belong together when they have the same full name, or when they share an email
 //! address or phone number and their names fit each other. Families and offices share a number
-//! under different names, so a shared number alone is not enough.
+//! under different names, so a shared number alone is not enough. A shared email address is when
+//! the names cannot be compared, one in Latin letters and one in another script.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -13,7 +14,7 @@ use unicode_normalization::char::is_combining_mark;
 use crate::birthday_scan::{display_name, each_card};
 use crate::carddav_client::{CardDavClient, CardDavError, DavAddressBook};
 use crate::contact_search::digits;
-use crate::fold::fold;
+use crate::fold::{fold, fold_umlauts};
 use crate::suspicious::is_suspicious;
 use crate::vcard::{VCard, typed};
 
@@ -211,9 +212,30 @@ struct Name {
     words: BTreeSet<String>,
     /// `Mr. Tan` and `Mrs. Tan` are two people.
     woman: Option<bool>,
+    /// The words with `ue` for `ü`, when there is an umlaut.
+    written_out: Option<BTreeSet<String>>,
+    /// Whether all letters are Latin ones, or none is. Not known for a mix.
+    latin: Option<bool>,
+}
+
+fn is_latin(name: &str) -> Option<bool> {
+    // `fold` took the accents off.
+    let mut letters = name.chars().filter(|c| c.is_alphabetic());
+    let latin = |c: char| matches!(c, 'a'..='z' | '\u{df}'..='\u{24f}');
+    let first = latin(letters.next()?);
+    letters.all(|c| latin(c) == first).then_some(first)
 }
 
 impl Name {
+    fn read(name: &str) -> Self {
+        let folded = fold(name);
+        Self {
+            written_out: fold_umlauts(name).map(|name| words(&name)),
+            latin: is_latin(&folded),
+            ..Self::new(&folded)
+        }
+    }
+
     /// Reads a name that went through `fold`.
     fn new(folded: &str) -> Self {
         let mut words = words(folded);
@@ -228,15 +250,30 @@ impl Name {
                 "mrs" | "ms" | "frau" => Some(true),
                 _ => None,
             });
-        Self { words, woman }
+        Self {
+            words,
+            woman,
+            ..Self::default()
+        }
     }
 
     /// `Anna`, `A. Tan` and `Anna Maria Tan` fit `Anna Tan`; `Ben Tan` does not. No name fits all.
-    fn fits(&self, other: &Self) -> bool {
+    fn fits<'a>(&'a self, other: &'a Self) -> bool {
         if self.woman.is_some_and(|woman| other.woman == Some(!woman)) {
             return false;
         }
-        let (a, b) = (&self.words, &other.words);
+        let ways = |name: &'a Self| std::iter::once(&name.words).chain(&name.written_out);
+        ways(self).any(|a| ways(other).any(|b| Self::words_fit(a, b)))
+    }
+
+    /// Whether these can be one person who has the same email address on both cards: `佐藤 花子`
+    /// says nothing against `Hanako Sato`.
+    fn may_be(&self, other: &Self) -> bool {
+        let scripts = self.latin.zip(other.latin);
+        self.fits(other) || scripts.is_some_and(|(a, b)| a != b)
+    }
+
+    fn words_fit(a: &BTreeSet<String>, b: &BTreeSet<String>) -> bool {
         let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
         // Each word stands for one word only: the `T.` of `T. Tan` is not the `Tan` of `Anna Tan`.
         let mut left: Vec<&String> = long.difference(short).collect();
@@ -290,7 +327,13 @@ fn sharing(
     if around.len() > MAX_SHARING {
         return Vec::new();
     }
-    let fits = |a: usize, b: usize| names[a].fits(&names[b]);
+    let fits = |a: usize, b: usize| {
+        if common == Common::Email {
+            names[a].may_be(&names[b])
+        } else {
+            names[a].fits(&names[b])
+        }
+    };
     let clear: BTreeSet<usize> = holders
         .iter()
         .copied()
@@ -309,7 +352,9 @@ fn sharing(
     for (n, &a) in holders.iter().enumerate() {
         for &b in holders.iter().skip(n + 1) {
             // Two cards with one and the same name need no other card to compare with.
-            let equal = names[a] == names[b] && !names[a].words.is_empty();
+            let (one, other) = (&names[a], &names[b]);
+            let equal =
+                one.words == other.words && one.woman == other.woman && !one.words.is_empty();
             if equal || (clear.contains(&a) && clear.contains(&b) && fits(a, b)) {
                 pairs.push((common, a, b));
             }
@@ -388,13 +433,18 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         .iter()
         .map(|contact| fold(contact.full_name.as_deref().unwrap_or_default()))
         .collect();
-    let names: Vec<Name> = folded.iter().map(|name| Name::new(name)).collect();
+    let names: Vec<Name> = contacts
+        .iter()
+        .map(|contact| Name::read(contact.full_name.as_deref().unwrap_or_default()))
+        .collect();
     let mut by_name: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
     let mut by_email: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (i, contact) in contacts.iter().enumerate() {
         if is_full_name(&folded[i]) {
-            by_name.entry(&names[i].words).or_default().push(i);
+            for words in std::iter::once(&names[i].words).chain(&names[i].written_out) {
+                by_name.entry(words).or_default().push(i);
+            }
         }
         for email in contact.emails.iter().filter(|email| email.contains('@')) {
             let email = email.trim().to_lowercase();
@@ -427,7 +477,7 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         let (a, b) = (root(&mut parents, a), root(&mut parents, b));
         let (first, second) = (a.min(b), a.max(b));
         if first != second {
-            let fits = |name: &Name| known[second].iter().all(|other| name.fits(other));
+            let fits = |name: &Name| known[second].iter().all(|other| name.may_be(other));
             if !known[first].iter().all(|name| fits(name)) {
                 continue;
             }
@@ -627,6 +677,26 @@ mod tests {
         ];
         let found: Vec<_> = found(&contacts).into_iter().map(|group| group.0).collect();
         assert_eq!(found, [["A. Tan", "Adam Tan"], ["A. Tan", "Anna Tan"]]);
+    }
+
+    #[test]
+    fn umlauts_and_other_scripts_do_not_hide_a_person() {
+        let zoe = person("Zoë Müller-Lüdenscheidt", "", "");
+        for other in [
+            "Zoe Mueller-Luedenscheidt",
+            "Zoe Muller-Ludenscheidt",
+            "Zoë Müller-Lüdenscheidt",
+        ] {
+            assert!(are_same(&zoe, &person(other, "", "")), "{other}");
+        }
+        let hanako = person("佐藤 花子", "hanako@kanjo.sg", "+81 90 1234 5678");
+        let latin = |name: &str, phone: &str| person(name, "hanako@kanjo.sg", phone);
+        assert!(are_same(&hanako, &latin("Hanako Sato", "")));
+        // A number is often a family's, and an address two people use is not one person's.
+        let by_phone = person("Ken Sato", "", "+81 90 1234 5678");
+        assert!(!are_same(&hanako, &by_phone));
+        let couple = [hanako, latin("Hanako Sato", ""), latin("Ken Sato", "")];
+        assert!(found(&couple).is_empty(), "{:?}", found(&couple));
     }
 
     #[test]

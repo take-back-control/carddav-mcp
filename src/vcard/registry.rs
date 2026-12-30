@@ -122,6 +122,10 @@ pub mod apple {
     /// `KIND` and `MEMBER` as Apple and other vCard 3.0 servers spell them.
     pub const KIND: &str = "X-ADDRESSBOOKSERVER-KIND";
     pub const MEMBER: &str = "X-ADDRESSBOOKSERVER-MEMBER";
+    /// How a name is said. Apple devices sort by it.
+    pub const PHONETIC_GIVEN_NAME: &str = "X-PHONETIC-FIRST-NAME";
+    pub const PHONETIC_FAMILY_NAME: &str = "X-PHONETIC-LAST-NAME";
+    pub const MAIDEN_NAME: &str = "X-MAIDENNAME";
     /// Built-in label form, `_$!<Spouse>!$_`.
     pub const LABEL_PREFIX: &str = "_$!<";
     pub const LABEL_SUFFIX: &str = ">!$_";

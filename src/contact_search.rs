@@ -4,7 +4,7 @@
 //! only at the start of a word: `anna` misses Johanna, and `2345` misses
 //! `0171 2345678`.
 
-use crate::fold::fold;
+use crate::fold::{fold, fold_umlauts};
 use crate::vcard::{registry::apple, syntax, typed::member_uid};
 
 /// What the comparison reads of a card.
@@ -12,18 +12,22 @@ pub const SEARCH_PROPERTIES: &[&str] = &[
     "FN",
     "N",
     "NICKNAME",
+    apple::PHONETIC_GIVEN_NAME,
+    apple::PHONETIC_FAMILY_NAME,
+    apple::MAIDEN_NAME,
     "EMAIL",
     "TEL",
     "ORG",
     "ADR",
     "TITLE",
     "ROLE",
+    "CATEGORIES",
     "MEMBER",
     apple::MEMBER,
     "NOTE",
 ];
 /// How many of them, from the start, make a direct match.
-pub const DIRECT: usize = 6;
+pub const DIRECT: usize = 9;
 /// Where the notes stand, which can be long.
 pub const NOTE: usize = SEARCH_PROPERTIES.len() - 1;
 
@@ -37,14 +41,14 @@ const MIN_PHONE_DIGITS: usize = 6;
 pub enum Match {
     /// By name, email, phone or organisation alone.
     Direct,
-    /// Only together with a postal address, a job or a note, or a group by the
+    /// Only together with a postal address, a job, a category or a note, or a group by the
     /// `uid` of a contact in it.
     Detail,
 }
 
 pub struct Query {
-    /// All of them must occur, in any order.
-    words: Vec<String>,
+    /// All of them must occur, in any order: each folded, or with its umlauts written out.
+    words: Vec<(String, Option<String>)>,
     /// The text as a `uid`.
     uid: String,
     /// The digits, when the text looks like a phone number.
@@ -59,7 +63,11 @@ impl Query {
                 .chars()
                 .all(|c| c.is_ascii_digit() || " +-/.()".contains(c));
         Self {
-            words: fold(text).split_whitespace().map(str::to_owned).collect(),
+            words: text
+                .split_whitespace()
+                .map(|word| (fold(word), fold_umlauts(word)))
+                .filter(|(word, _)| !word.is_empty())
+                .collect(),
             uid: member_uid(text).to_owned(),
             phone: phone.then_some(digits),
         }
@@ -114,12 +122,19 @@ impl Query {
             };
             target.push_str(&fold(&value));
             target.push('\n');
+            if let Some(written_out) = fold_umlauts(&value) {
+                target.push_str(&written_out);
+                target.push('\n');
+            }
         }
-        let direct = |word: &String| text.contains(word);
+        let within = |text: &str, (word, written_out): &(String, Option<String>)| {
+            text.contains(word) || written_out.as_ref().is_some_and(|word| text.contains(word))
+        };
+        let direct = |word: &(String, Option<String>)| within(&text, word);
         if same_phone || (!self.words.is_empty() && self.words.iter().all(direct)) {
             return Some(Match::Direct);
         }
-        let anywhere = |word: &String| direct(word) || details.contains(word);
+        let anywhere = |word: &(String, Option<String>)| direct(word) || within(&details, word);
         (has_member || (!self.words.is_empty() && self.words.iter().all(anywhere)))
             .then_some(Match::Detail)
     }
@@ -187,6 +202,33 @@ mod tests {
             assert_eq!(Query::new(query).matches(anna), expected, "{query}");
         }
         assert!(Match::Direct < Match::Detail);
+    }
+
+    #[test]
+    fn a_reading_a_former_name_and_a_category_are_found() {
+        let yulia = "FN:Юлия Иванова\nX-PHONETIC-FIRST-NAME:Yulia\nX-PHONETIC-LAST-NAME:Ivanova\n\
+            X-MAIDENNAME:Смирнова\nCATEGORIES:Choir,Family\n";
+        for (query, expected) in [
+            ("ivanova yulia", Some(Match::Direct)),
+            ("смирнова", Some(Match::Direct)),
+            ("choir", Some(Match::Detail)),
+            ("smirnova", None),
+        ] {
+            assert_eq!(Query::new(query).matches(yulia), expected, "{query}");
+        }
+    }
+
+    #[test]
+    fn an_umlaut_is_found_however_it_is_written() {
+        for (stored, query) in [
+            ("FN:Zoë Müller", "mueller"),
+            ("FN:Zoe Mueller", "Müller zoë"),
+            ("FN:Zoë Müller", "muller"),
+            ("FN:Zoë Müller", "MÜLLER"),
+        ] {
+            assert!(Query::new(query).matches(stored).is_some(), "{query}");
+        }
+        assert!(Query::new("mueler").matches("FN:Müller").is_none());
     }
 
     #[test]

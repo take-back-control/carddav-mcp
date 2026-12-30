@@ -27,9 +27,47 @@ pub fn fold(text: &str) -> String {
     folded
 }
 
+/// The same with `ae`, `oe` and `ue` for the umlauts, as people write them where a keyboard has
+/// none. `None` for a text without an umlaut.
+pub fn fold_umlauts(text: &str) -> Option<String> {
+    let written_out = |c: char| {
+        Some(match c {
+            'ä' | 'Ä' => "ae",
+            'ö' | 'Ö' | 'ø' | 'Ø' => "oe",
+            'ü' | 'Ü' => "ue",
+            'å' | 'Å' => "aa",
+            _ => return None,
+        })
+    };
+    if text.is_ascii() || !text.nfc().any(|c| written_out(c).is_some()) {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.nfc() {
+        match written_out(c) {
+            Some(letters) => out.push_str(letters),
+            None => out.push(c),
+        }
+    }
+    Some(fold(&out))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::fold;
+    use super::{fold, fold_umlauts};
+
+    #[test]
+    fn umlauts_are_also_written_out() {
+        for (text, folded) in [
+            ("Müller-Lüdenscheidt", Some("mueller-luedenscheidt")),
+            ("Mu\u{308}ller", Some("mueller")),
+            ("Åse Bjørn GROß", Some("aase bjoern gross")),
+            ("Mueller", None),
+            ("Nguyễn 東京", None),
+        ] {
+            assert_eq!(fold_umlauts(text).as_deref(), folded, "{text}");
+        }
+    }
 
     #[test]
     fn case_and_accents_do_not_matter() {
