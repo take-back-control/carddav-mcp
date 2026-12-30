@@ -39,6 +39,8 @@ pub const SCAN_VERSION: Version = Version::V3;
 /// A card whose birthday falls inside the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Found {
+    /// The address book as it was asked for.
+    pub book_href: String,
     pub href: String,
     pub uid: Option<String>,
     pub full_name: Option<String>,
@@ -116,6 +118,7 @@ pub async fn scan_book(
                 continue;
             };
             scan.found.push(Found {
+                book_href: book_href.to_owned(),
                 href: contact.href,
                 uid: card.text("UID"),
                 full_name: display_name(&card),

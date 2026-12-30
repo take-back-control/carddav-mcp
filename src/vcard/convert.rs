@@ -68,6 +68,17 @@ pub fn foreign(card: &VCard) -> Vec<String> {
     found
 }
 
+/// Like [`foreign`], every part with the value of its property.
+pub fn foreign_parts(card: &VCard) -> Vec<(String, String)> {
+    let of = |property: &Property| {
+        let value = property.value.clone();
+        foreign_in(property, card.version)
+            .into_iter()
+            .map(move |part| (part, value.clone()))
+    };
+    card.properties.iter().flat_map(of).collect()
+}
+
 fn foreign_in(property: &Property, version: Version) -> Vec<String> {
     let name = property.name.to_ascii_uppercase();
     // An extension is defined everywhere by name; its parameters follow the

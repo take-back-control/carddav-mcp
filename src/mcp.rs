@@ -392,7 +392,7 @@ fn birthdays_result(
                 address_book: books
                     .iter()
                     .filter(|_| books.len() > 1)
-                    .find(|book| found.href.starts_with(&book.href))
+                    .find(|book| found.book_href == book.href)
                     .map(|book| book.display_name.clone()),
                 href: found.href,
                 uid: found.uid,
@@ -1409,6 +1409,7 @@ mod tests {
     #[test]
     fn a_birthday_whose_name_gives_orders_is_marked() {
         let found = |name: &str| birthday_scan::Found {
+            book_href: "/".to_owned(),
             href: "/a.vcf".to_owned(),
             uid: None,
             full_name: Some(name.to_owned()),
@@ -1516,7 +1517,8 @@ mod tests {
     fn birthdays_result_maps_dates_ages_order_and_counts() {
         let today = NaiveDate::from_ymd_opt(2027, 2, 27).unwrap();
         let found = |name: &str, raw: &str, days_until: u32| birthday_scan::Found {
-            href: format!("/dav/card/u/default/{name}.vcf"),
+            book_href: "/dav/card/u/default/".to_owned(),
+            href: format!("/dav/card/%75/default/{name}.vcf"),
             uid: Some(name.to_owned()),
             full_name: Some(name.to_owned()),
             birthday: birthday::parse_bday(raw).unwrap(),

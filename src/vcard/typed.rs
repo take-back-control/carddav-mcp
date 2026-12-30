@@ -513,6 +513,17 @@ impl ContactView {
     /// For lists: `properties` keeps only what no typed field shows, so a
     /// contact does not say everything twice.
     pub fn without_repeats(mut self) -> Self {
+        /// Typed fields with a label.
+        const LABELLED: &[&str] = &[
+            "EMAIL",
+            "TEL",
+            "IMPP",
+            "URL",
+            "ADR",
+            "RELATED",
+            apple::RELATED_NAMES,
+            apple::ADR_COUNTRY,
+        ];
         const EVERY: &[&str] = &[
             "EMAIL",
             "TEL",
@@ -542,8 +553,22 @@ impl ContactView {
         if self.anniversary.is_some() {
             shown_once.push("ANNIVERSARY");
         }
+        // Their labels are in no typed field, so they stay together with them.
+        let own_label: BTreeSet<String> = self
+            .properties
+            .iter()
+            .filter(|property| property.name.eq_ignore_ascii_case(apple::LABEL))
+            .filter_map(|property| property.group.clone())
+            .collect();
         self.properties.retain(|property| {
             let name = property.name.as_str();
+            let has_label = property
+                .group
+                .as_ref()
+                .is_some_and(|group| own_label.contains(group));
+            if has_label && !LABELLED.contains(&name) {
+                return true;
+            }
             if let Some(at) = shown_once.iter().position(|shown| *shown == name) {
                 shown_once.swap_remove(at);
                 return false;
@@ -652,11 +677,19 @@ fn view_contact_points(card: &VCard, view: &mut ContactView) {
 }
 
 fn view_related(card: &VCard) -> Vec<Related> {
+    related_of(card)
+        .into_iter()
+        .map(|(related, _)| related)
+        .collect()
+}
+
+/// Every relation with the property that holds it.
+pub fn related_of(card: &VCard) -> Vec<(Related, &super::Property)> {
     let labels = Labels::of(card);
     card.properties
         .iter()
         .filter_map(|property| {
-            if property.is("RELATED") {
+            let related = if property.is("RELATED") {
                 let is_uri = !property
                     .param_values("VALUE")
                     .first()
@@ -685,7 +718,8 @@ fn view_related(card: &VCard) -> Vec<Related> {
                 })
             } else {
                 None
-            }
+            };
+            related.map(|related| (related, property))
         })
         .collect()
 }

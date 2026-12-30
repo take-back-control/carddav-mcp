@@ -295,28 +295,7 @@ fn apply_attributes(
         }
     }
 
-    match &patch.related {
-        Patch::Keep => {}
-        Patch::Clear => replace(
-            card,
-            &["RELATED", apple::RELATED_NAMES],
-            Vec::new(),
-            &mut ctx.touched,
-        ),
-        Patch::Set(related) => {
-            let mut properties = Vec::new();
-            for item in related {
-                properties.extend(related_properties(item, &mut ctx.groups, &ctx.labels));
-            }
-            let properties = convert_new(properties, ctx.version, &mut ctx.groups)?;
-            replace(
-                card,
-                &["RELATED", apple::RELATED_NAMES],
-                properties,
-                &mut ctx.touched,
-            );
-        }
-    }
+    apply_related(card, patch, ctx)?;
 
     match &patch.photo {
         Patch::Keep => {}
@@ -700,6 +679,65 @@ fn address_properties(
     properties
 }
 
+fn apply_related(
+    card: &mut VCard,
+    patch: &ContactPatch,
+    ctx: &mut Context,
+) -> Result<(), VcardError> {
+    match &patch.related {
+        Patch::Keep => {}
+        Patch::Clear => replace(
+            card,
+            &["RELATED", apple::RELATED_NAMES],
+            Vec::new(),
+            &mut ctx.touched,
+        ),
+        Patch::Set(related) => {
+            // One that is only sent back stays as it is, with its group and label.
+            let mut stored: Vec<(Related, Property)> = typed::related_of(card)
+                .into_iter()
+                .map(|(related, property)| (normalized_related(&related), property.clone()))
+                .collect();
+            let mut properties = Vec::new();
+            for item in related {
+                let sent = normalized_related(item);
+                if let Some(index) = stored.iter().position(|(known, _)| *known == sent) {
+                    properties.push(stored.remove(index).1);
+                    continue;
+                }
+                let new = related_properties(item, &mut ctx.groups, &ctx.labels);
+                properties.extend(convert_new(new, ctx.version, &mut ctx.groups)?);
+            }
+            replace(
+                card,
+                &["RELATED", apple::RELATED_NAMES],
+                properties,
+                &mut ctx.touched,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn normalized_related(related: &Related) -> Related {
+    Related {
+        value: related.value.trim().to_owned(),
+        types: related
+            .types
+            .iter()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .collect(),
+        label: related
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(ToOwned::to_owned),
+        uri: related.uri,
+    }
+}
+
 fn related_properties(
     related: &Related,
     groups: &mut GroupAllocator,
@@ -713,13 +751,7 @@ fn related_properties(
         text.set_param("VALUE", vec!["text".to_owned()]);
         text
     };
-    let types: Vec<String> = related
-        .types
-        .iter()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty())
-        .collect();
-    property.set_param("TYPE", types);
+    property.set_param("TYPE", normalized_related(related).types);
     with_label(property, related.label.as_deref(), groups, labels)
 }
 
@@ -1370,6 +1402,42 @@ mod tests {
         let view = typed::view(&card);
         assert_eq!(view.addresses[0].street, "2 New Road, Block B\nLevel 3");
         assert_eq!(view.addresses[0].country_code.as_deref(), Some("us"));
+    }
+
+    #[test]
+    fn a_relation_or_label_that_is_only_sent_back_stays_as_stored() {
+        let stored = VCard::parse(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:1\r\nFN:Kim\r\nitem1.X-ABRELATEDNAMES;TYPE=PREF:Eve\r\n\
+             item1.X-ABLabel:_$!<Spouse>!$_\r\nitem2.TITLE:Dr\r\nitem2.X-ABLabel:Old job\r\n\
+             item3.X-ABRELATEDNAMES;X-FOO=1:Kid\r\nitem3.X-ABLabel:Godson\r\nitem3.X-OTHER:keep\r\n\
+             END:VCARD\r\n",
+        )
+        .unwrap();
+        let view = typed::view(&stored);
+        let mut related = serde_json::to_value(&view.related).unwrap();
+        let tom = serde_json::json!({ "value": "Tom", "label": "Friend" });
+        related.as_array_mut().unwrap().push(tom);
+        let patch = serde_json::from_value(serde_json::json!({ "related": related })).unwrap();
+        let mut changed = stored;
+        apply(&mut changed, &patch, chrono::Utc::now()).unwrap();
+        let changed = changed.serialize();
+        for line in [
+            "item1.X-ABRELATEDNAMES;TYPE=PREF:Eve",
+            "item3.X-ABRELATEDNAMES;X-FOO=1:Kid",
+            "item3.X-OTHER:keep",
+        ] {
+            assert!(changed.contains(line), "{changed}");
+        }
+        assert_eq!(changed.matches("Godson").count(), 1, "{changed}");
+        assert!(changed.contains(":Tom"), "{changed}");
+        // The label of a title is in no typed field.
+        let rest: Vec<String> = view
+            .without_repeats()
+            .properties
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert_eq!(rest, ["TITLE", "X-ABLABEL", "X-ABLABEL", "X-OTHER"]);
     }
 
     #[test]

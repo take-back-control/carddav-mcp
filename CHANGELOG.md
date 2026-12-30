@@ -13,7 +13,8 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Fixed
 
 - A link to another person (`related`) that is added to a contact later is stored in the form most apps show, as when the contact is created.
-- The warning about parts that many apps do not show names only those that the change brought in, and says what to do.
+- The warning about parts that many apps do not show names only those that the change brought in, and says what to do, or why the contact cannot be written for those apps.
+- A relation that is only sent back with `related` keeps its label and what other apps noted with it.
 - A change that the server confirms with an empty answer labelled as a web page is no longer reported as an error.
 
 ## [0.8.0] - 2026-12-30
