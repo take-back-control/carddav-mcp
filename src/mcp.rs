@@ -4,6 +4,7 @@
 //! in request extensions. Every tool forwards that bearer unchanged to
 //! Stalwart through `CardDavClient`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -24,7 +25,7 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::birthday;
 use crate::birthday_scan;
-use crate::carddav_client::{CardDavClient, DavContact, Rights};
+use crate::carddav_client::{CardDavClient, DavContact, GroupMember, Rights};
 use crate::contact_page;
 use crate::contact_sync;
 use crate::contact_write::{self, map_carddav_err};
@@ -482,6 +483,12 @@ pub struct ContactsResult {
     /// narrow the query), an address book is too large to compare every card,
     /// or one could no longer be read.
     pub complete: bool,
+    /// The people in the groups found, by the `uid`s in `members`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub people_in_groups: Vec<GroupMember>,
+    /// A name in `people_in_groups` looks like an attempt to give instructions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspicious: bool,
 }
 
 /// One page of an address book, in href order.
@@ -856,7 +863,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. It finds the letters you give, not other forms of a word: `allerg` finds both allergy and allergic. The `uid` of a contact finds the groups it is in. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. It finds the letters you give, not other forms of a word: `allerg` finds both allergy and allergic. The `uid` of a contact finds the groups it is in, and with a group come the names and addresses of its people. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -909,7 +916,27 @@ impl CardDavMcpService {
                 .map_err(map_carddav_err)?;
             let contacts: Vec<_> = matches.into_iter().map(listed_contact).collect();
             count = Some(contacts.len());
-            structured_result(&ContactsResult { contacts, complete })
+            let members: HashSet<_> = contacts
+                .iter()
+                .flat_map(|found| &found.contact.members)
+                .map(|uid| uid.to_lowercase())
+                .collect();
+            let people_in_groups = if members.is_empty() {
+                Vec::new()
+            } else {
+                self.carddav
+                    .people(&token.0, &hrefs, &members)
+                    .await
+                    .map_err(map_carddav_err)?
+            };
+            structured_result(&ContactsResult {
+                suspicious: people_in_groups.iter().any(|one| {
+                    is_suspicious(&one.name) || one.email.as_deref().is_some_and(is_suspicious)
+                }),
+                contacts,
+                complete,
+                people_in_groups,
+            })
         }
         .instrument(span.clone())
         .await;

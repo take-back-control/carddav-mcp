@@ -700,6 +700,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_group_comes_with_the_names_of_its_people() {
+        let fake = fake_stalwart::FakeStalwart::start(vcard::Version::V3, true).await;
+        fake.with(|state| {
+            for (name, card) in [
+                ("g", "FN:Choir\r\nX-ADDRESSBOOKSERVER-KIND:group\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:A1\r\nX-ADDRESSBOOKSERVER-MEMBER:urn:uuid:gone"),
+                ("a1", "FN:Ada\r\nitem1.EMAIL;TYPE=WORK:ada@kanjo.sg\r\nEMAIL:two@kanjo.sg"),
+                ("b", "FN:Ben"),
+            ] {
+                state.seed(
+                    &format!("/dav/card/u/default/{name}.vcf"),
+                    &format!("BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{name}\r\n{card}\r\nEND:VCARD\r\n"),
+                );
+            }
+        });
+        let search = async |query: &str| {
+            let arguments =
+                serde_json::json!({"query": query, "addressbook_href": "/dav/card/u/default/"});
+            call_tool(&fake.server.uri(), "search_contacts", arguments).await
+        };
+        let found = search("choir").await;
+        let people = r#""people_in_groups":[{"email":"ada@kanjo.sg","name":"Ada","uid":"a1"}]"#;
+        assert!(found.contains(people), "{found}");
+        let found = search("ben").await;
+        assert!(!found.contains("people_in_groups"), "{found}");
+    }
+
+    #[tokio::test]
     async fn a_session_is_refused_to_another_user() {
         let router = router(test_config());
         let id = open_session(&router).await;

@@ -8,6 +8,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 ### Added
 
 - `find_duplicate_contacts` lists contacts that are likely the same person, by name, email or phone, across all address books. It changes nothing.
+- `search_contacts` gives the names and addresses of the people in a group it finds, in `people_in_groups`.
 
 ### Changed
 

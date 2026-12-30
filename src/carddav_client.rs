@@ -29,7 +29,7 @@ use std::fmt::Write as _;
 use crate::birthday_scan::SCAN_VERSION;
 use crate::contact_search::{DIRECT, Match, NOTE, Query, SEARCH_PROPERTIES};
 use crate::upstream;
-use crate::vcard::Version;
+use crate::vcard::{Version, syntax, typed::member_uid};
 
 #[allow(unknown_lints, clippy::duration_suboptimal_units)]
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
@@ -366,6 +366,37 @@ struct DavHttpResponse {
     etag: Option<String>,
     location: Option<String>,
     content_type: Option<String>,
+}
+
+/// A contact in a group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct GroupMember {
+    pub uid: String,
+    pub name: String,
+    /// The first address of the card.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl GroupMember {
+    fn read(card: &str) -> Self {
+        let mut member = Self::default();
+        for line in syntax::unfold(card) {
+            let Some((head, value)) = line.split_once(':') else {
+                continue;
+            };
+            let name = head.split(';').next().unwrap_or_default();
+            let name = name.rsplit('.').next().unwrap_or_default();
+            let text = || syntax::unescape_text(value).chars().take(200).collect();
+            match name.to_ascii_uppercase().as_str() {
+                "UID" => member_uid(value.trim()).clone_into(&mut member.uid),
+                "FN" if member.name.is_empty() => member.name = text(),
+                "EMAIL" if member.email.is_none() => member.email = Some(text()),
+                _ => {}
+            }
+        }
+        member
+    }
 }
 
 impl CardDavClient {
@@ -906,6 +937,25 @@ impl CardDavClient {
             .collect();
         contacts.sort_by_key(|contact| places.get(contact.href.as_str()).copied());
         Ok((contacts, complete))
+    }
+
+    /// Name and first address of the contacts with these `uid`s.
+    pub async fn people(
+        &self,
+        token: &str,
+        books: &[String],
+        uids: &HashSet<String>,
+    ) -> Result<Vec<GroupMember>, CardDavError> {
+        let mut people = Vec::new();
+        for book in books {
+            let (cards, _) = match self.scan(token, book, &["UID", "FN", "EMAIL"]).await {
+                Err(error) if error.is_unreadable_book() => continue,
+                cards => cards?,
+            };
+            let members = cards.iter().map(|(_, card)| GroupMember::read(card));
+            people.extend(members.filter(|one| uids.contains(&one.uid.to_lowercase())));
+        }
+        Ok(people)
     }
 
     /// These properties of every card in one book. The flag is false when the
