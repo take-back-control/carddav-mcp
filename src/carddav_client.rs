@@ -1237,13 +1237,7 @@ impl CardDavClient {
             self.evict(token);
             return Err(CardDavError::Unauthorized);
         }
-        // "No content" has no page, whatever type is written on it.
-        if status.is_success()
-            && status != StatusCode::NO_CONTENT
-            && upstream::is_web_page(response.headers())
-        {
-            return Err(CardDavError::WebPage);
-        }
+        let is_web_page = status.is_success() && upstream::is_web_page(response.headers());
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {
             let body = read_prefix(response, ERROR_SNIPPET_BYTES).await;
             if String::from_utf8_lossy(&body).contains("no-uid-conflict") {
@@ -1260,6 +1254,10 @@ impl CardDavClient {
         }
 
         let body = read_limited(response, self.max_response_bytes).await?;
+        // An empty answer is no page, whatever its label.
+        if is_web_page && !body.is_empty() {
+            return Err(CardDavError::WebPage);
+        }
         if status == StatusCode::PRECONDITION_FAILED
             && let Some(limit) = size_limit(&String::from_utf8_lossy(&body))
         {
