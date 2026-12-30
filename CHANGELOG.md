@@ -11,6 +11,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ### Changed
 
+- `search_contacts`, `upcoming_birthdays` and `delete_contact` say what they leave out: other forms of a word, birthdays that stand only in a calendar, and groups that still name a deleted contact.
 - `upcoming_birthdays` names the address book of each contact when it reads several.
 - The answers of `create_contact` and `update_contact` are shorter: `properties` holds only what no other field shows, as in searches.
 

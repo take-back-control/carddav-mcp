@@ -734,7 +734,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "List contacts whose birthday falls within the next N days, across one or all address books. One call; do not page list_contacts and parse vCards for this.",
+        description = "List contacts whose birthday falls within the next N days, across one or all address books. Birthdays that stand only in a calendar are not in it. One call; do not page list_contacts and parse vCards for this.",
         annotations(
             title = "Upcoming birthdays",
             read_only_hint = true,
@@ -856,7 +856,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. The `uid` of a contact finds the groups it is in. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
+        description = "Search contacts by name, email, phone, organisation, postal address, job or note in one or all address books; those found only by address, job or note come last. It finds the letters you give, not other forms of a word: `allerg` finds both allergy and allergic. The `uid` of a contact finds the groups it is in. `properties` holds only what no other field shows. Long texts are cut and say so, and a custom label may be missing: `get_contact` returns the whole card.",
         annotations(
             title = "Search contacts",
             read_only_hint = true,
@@ -1128,7 +1128,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Permanently delete one CardDAV contact by href, optionally requiring its current ETag.",
+        description = "Permanently delete one CardDAV contact by href, optionally requiring its current ETag. A group that has the contact as a member is not changed: `search_contacts` with the contact's `uid` finds such groups first.",
         annotations(
             title = "Delete contact",
             read_only_hint = false,
