@@ -116,7 +116,13 @@ pub async fn create(
             other => map_carddav_err(other),
         })?;
     match readback(client, token, &written.href, version, &uid).await {
-        Ok(served) => finish(client, token, written.href, served, &card, uid, version).await,
+        Ok(served) => {
+            let mut written = finish(written.href, served, &card, uid, version);
+            written
+                .warnings
+                .extend(compatibility_warning(client, token, &written.href, version, &[]).await);
+            Ok(written)
+        }
         Err(problem) => {
             let href = written.href;
             match client
@@ -161,13 +167,15 @@ pub async fn update(
     // asks for: a requested version is then reached by this service's own
     // conversion (Apple spellings become RFC 6350 properties and back), not
     // by the server's rendering of one version's data under another's label.
-    let wants_three = patch.version != Some(Version::V4) && sets_a_date_without_year(patch);
+    let wants_three = patch.version != Some(Version::V4)
+        && (sets_a_date_without_year(patch) || matches!(patch.related, Patch::Set(_)));
     let preferred = wants_three.then_some(Version::V3);
-    let mut existing = read_in_its_own_version(client, token, contact_href, preferred).await?;
+    let (mut existing, mut known) =
+        read_in_its_own_version(client, token, contact_href, preferred).await?;
     let mut plan = plan_update(&existing.vcard, patch, now);
     if plan.is_err() && preferred.is_some() {
         // Another field of the call may need 4.0.
-        existing = read_in_its_own_version(client, token, contact_href, None).await?;
+        (existing, known) = read_in_its_own_version(client, token, contact_href, None).await?;
         plan = plan_update(&existing.vcard, patch, now);
     }
     let plan = plan?;
@@ -178,17 +186,11 @@ pub async fn update(
         .map_err(map_carddav_err)?;
     match readback(client, token, contact_href, plan.version, &plan.uid).await {
         Ok(served) => {
-            let mut written = finish(
-                client,
-                token,
-                written.href,
-                served,
-                &plan.card,
-                plan.uid,
-                plan.version,
-            )
-            .await?;
+            let mut written = finish(written.href, served, &plan.card, plan.uid, plan.version);
             // Only a change that brings it about is worth a word.
+            let href = &written.href;
+            let foreign = compatibility_warning(client, token, href, plan.version, &known).await;
+            written.warnings.extend(foreign);
             let known = VCard::parse(&existing.vcard)
                 .ok()
                 .and_then(|card| shown_as_company(&card));
@@ -295,28 +297,30 @@ pub fn plan_update(
 /// what it names. The server's default rendering is asked for first, and the
 /// other one only when that is not clean, or when it is not `preferred`. A card foreign in both renderings is
 /// worked in the default one, where `normalize` converts or refuses by name.
+///
+/// Also returns what the 3.0 rendering, if it was read, has that 3.0 does not define.
 async fn read_in_its_own_version(
     client: &CardDavClient,
     token: &str,
     contact_href: &str,
     preferred: Option<Version>,
-) -> Result<DavContact, ErrorData> {
+) -> Result<(DavContact, Vec<String>), ErrorData> {
     let default_rendering = client
         .get_contact(token, contact_href, None)
         .await
         .map_err(map_carddav_err)?;
     let Ok(card) = VCard::parse(&default_rendering.vcard) else {
-        return Ok(default_rendering);
+        return Ok((default_rendering, Vec::new()));
     };
+    let foreign = convert::foreign(&card);
     // Turned into 3.0 and back, embedded files lose their exact type.
     let has_files = card
         .properties
         .iter()
         .any(|property| property.value.starts_with("data:"));
-    if (has_files || preferred.is_none_or(|version| version == card.version))
-        && convert::foreign(&card).is_empty()
+    if (has_files || preferred.is_none_or(|version| version == card.version)) && foreign.is_empty()
     {
-        return Ok(default_rendering);
+        return Ok((default_rendering, foreign));
     }
     let other = match card.version {
         Version::V3 => Version::V4,
@@ -326,13 +330,21 @@ async fn read_in_its_own_version(
         .get_contact(token, contact_href, Some(other))
         .await
         .map_err(map_carddav_err)?;
-    let clean = VCard::parse(&other_rendering.vcard)
-        .is_ok_and(|card| card.version == other && convert::foreign(&card).is_empty());
-    Ok(if clean {
+    let other_foreign = VCard::parse(&other_rendering.vcard)
+        .ok()
+        .filter(|card| card.version == other)
+        .map(|card| convert::foreign(&card));
+    let clean = other_foreign.as_ref().is_some_and(Vec::is_empty);
+    let in_three = match other {
+        Version::V3 => other_foreign.unwrap_or_default(),
+        Version::V4 => foreign,
+    };
+    let rendering = if clean {
         other_rendering
     } else {
         default_rendering
-    })
+    };
+    Ok((rendering, in_three))
 }
 
 /// Without the advice to try again: the card was written.
@@ -381,23 +393,18 @@ async fn readback(
     Ok((card, served))
 }
 
-async fn finish(
-    client: &CardDavClient,
-    token: &str,
+fn finish(
     href: String,
     (card, served): (VCard, DavContact),
     written: &VCard,
     uid: String,
     version: Version,
-) -> Result<Written, ErrorData> {
+) -> Written {
     let mut warnings = Vec::new();
     warnings.extend(served_differs(written, &card));
-    if version == Version::V4 {
-        warnings.extend(compatibility_warning(client, token, &href).await);
-    }
     let contact = typed::view(&card);
     warnings.extend(shown_as_company(&card));
-    Ok(Written {
+    Written {
         href,
         etag: served.etag,
         uid,
@@ -406,7 +413,7 @@ async fn finish(
         #[cfg(test)]
         vcard: served.vcard,
         warnings,
-    })
+    }
 }
 
 /// Apple devices take the name from its parts, and without them show the company.
@@ -538,8 +545,17 @@ fn served_differs(written: &VCard, served: &VCard) -> Option<String> {
 
 /// After a 4.0 write, ask for the 3.0 rendering and say what readers that do
 /// not request 4.0 will get. Measured, not assumed: a server that keeps the
-/// version produces no warning.
-async fn compatibility_warning(client: &CardDavClient, token: &str, href: &str) -> Option<String> {
+/// version produces no warning. What the card had before, `known`, is not said again.
+async fn compatibility_warning(
+    client: &CardDavClient,
+    token: &str,
+    href: &str,
+    version: Version,
+    known: &[String],
+) -> Option<String> {
+    if version != Version::V4 {
+        return None;
+    }
     let served = match client.get_contact(token, href, Some(Version::V3)).await {
         Ok(served) => served,
         Err(error) => {
@@ -559,12 +575,13 @@ async fn compatibility_warning(client: &CardDavClient, token: &str, href: &str) 
     if card.version != Version::V3 {
         return None;
     }
-    let foreign = convert::foreign(&card);
+    let mut foreign = convert::foreign(&card);
+    foreign.retain(|item| !known.contains(item));
     if foreign.is_empty() {
         return None;
     }
     Some(format!(
-        "This server stores the contact's data without a version and renders whichever version a reader asks for. Readers of vCard 3.0 receive this contact as VERSION:3.0 carrying constructs vCard 3.0 does not define: {}. Write it as version 3.0 if those readers must see it correctly.",
+        "Apps that read vCard 3.0, which most do, get this contact as VERSION:3.0 with parts that 3.0 does not define and may not show them: {}. If they must, send those fields again with `version` 3.0.",
         foreign.join(", ")
     ))
 }
@@ -918,8 +935,8 @@ mod tests {
             .unwrap();
         assert_eq!(created.version, Version::V4);
         // The default rendering says 3.0 and carries GENDER, so the data is
-        // 4.0 data: the update reads and writes 4.0, keeping GENDER, and
-        // repeats the compatibility warning.
+        // 4.0 data: the update reads and writes 4.0, keeping GENDER. The
+        // compatibility warning came with the create and is not repeated.
         let written = update(
             &client,
             TOKEN,
@@ -934,7 +951,7 @@ mod tests {
         assert!(written.vcard.contains("GENDER:M"));
         assert!(written.vcard.contains("NOTE:changed"));
         assert!(written.vcard.contains("LANG;PREF=1:en"));
-        assert_eq!(written.warnings.len(), 1);
+        assert_eq!(written.warnings, Vec::<String>::new());
         let puts = fake.with(|state| state.puts.clone());
         assert_eq!(puts.len(), 2);
         assert!(puts[1].1.starts_with("BEGIN:VCARD\r\nVERSION:4.0\r\n"));
@@ -1274,6 +1291,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_many_apps_do_not_show_is_said_once() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let client = fake.client();
+        let card = create(&client, TOKEN, BOOK, &patch(VICTOR), now())
+            .await
+            .unwrap();
+        let change = async |text| {
+            update(&client, TOKEN, &card.href, None, &patch(text), now())
+                .await
+                .unwrap()
+                .warnings
+        };
+        assert_eq!(change(r#"{"note": "hello"}"#).await, Vec::<String>::new());
+        let warnings = change(r#"{"anniversary": "--05-06"}"#).await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(!warnings[0].contains("GENDER"), "{warnings:?}");
+    }
+
+    #[tokio::test]
     async fn a_second_title_stays_and_a_half_changed_name_is_reported() {
         let fake = FakeStalwart::start(Version::V3, true).await;
         let client = fake.client();
@@ -1396,6 +1432,10 @@ mod tests {
             (r#"{"birthday": "--04-15"}"#, true),
             (r#"{"birthday": "--04-15", "gender": {"sex": "F"}}"#, false),
             (r#"{"gender": {"sex": "F"}}"#, false),
+            (
+                r#"{"related": [{"value": "Tom", "label": "Partner"}]}"#,
+                true,
+            ),
             (r#"{"birthday": "1990-04-15"}"#, false),
             (r#"{"birthday": "--04-15", "version": "4.0"}"#, false),
         ] {

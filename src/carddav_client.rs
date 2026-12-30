@@ -552,9 +552,8 @@ impl CardDavClient {
         Ok(books)
     }
 
-    /// The hrefs of every address book the caller may read, for a call that
-    /// names none.
-    pub async fn readable_books(&self, token: &str) -> Result<Vec<String>, CardDavError> {
+    /// Every address book the caller may read, for a call that names none.
+    pub async fn readable_books(&self, token: &str) -> Result<Vec<DavAddressBook>, CardDavError> {
         let books = self.list_address_books(token).await?;
         Ok(books
             .into_iter()
@@ -563,7 +562,6 @@ impl CardDavClient {
                     .iter()
                     .any(|privilege| privilege == "read" || privilege == "all")
             })
-            .map(|book| book.href)
             .collect())
     }
 

@@ -924,8 +924,8 @@ pub struct ContactPatch {
     /// Never changes on update.
     #[serde(default)]
     pub uid: Option<String>,
-    /// vCard version to write. Omit for 3.0 on create, which most apps expect, and for the stored
-    /// one on update. What a version cannot hold is refused, not dropped.
+    /// vCard version to write. Omit for 3.0 on create, which most apps expect, and on
+    /// update for the one that fits what is stored. What a version cannot hold is refused, not dropped.
     #[serde(default)]
     pub version: Option<Version>,
     /// Required on create; cannot be cleared. For a person, send `given_name` and `family_name` as

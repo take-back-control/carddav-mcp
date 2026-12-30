@@ -5,8 +5,15 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 ## [Unreleased]
 
+### Changed
+
+- `upcoming_birthdays` names the address book of each contact when it reads several.
+- The answers of `create_contact` and `update_contact` are shorter: `properties` holds only what no other field shows, as in searches.
+
 ### Fixed
 
+- A link to another person (`related`) that is added to a contact later is stored in the form most apps show, as when the contact is created.
+- The warning about parts that many apps do not show names only those that the change brought in, and says what to do.
 - A change that the server confirms with an empty answer labelled as a web page is no longer reported as an error.
 
 ## [0.8.0] - 2026-12-30

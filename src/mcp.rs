@@ -374,6 +374,7 @@ pub struct UpcomingBirthdaysParams {
 /// age, soonest first, then by name.
 fn birthdays_result(
     scan: birthday_scan::Scan,
+    books: &[crate::carddav_client::DavAddressBook],
     today: NaiveDate,
     days: u32,
 ) -> UpcomingBirthdaysResult {
@@ -388,6 +389,11 @@ fn birthdays_result(
                 .any(|text| is_suspicious(text));
             UpcomingBirthday {
                 suspicious,
+                address_book: books
+                    .iter()
+                    .filter(|_| books.len() > 1)
+                    .find(|book| found.href.starts_with(&book.href))
+                    .map(|book| book.display_name.clone()),
                 href: found.href,
                 uid: found.uid,
                 full_name: found.full_name,
@@ -426,6 +432,9 @@ const fn default_birthday_days() -> u32 {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UpcomingBirthday {
     pub href: String,
+    /// Name of the address book, when several were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address_book: Option<String>,
     pub uid: Option<String>,
     pub full_name: Option<String>,
     /// `BDAY` as the card stores it, or `--MM-DD` when it records no year.
@@ -548,10 +557,9 @@ pub struct ContactWriteResult {
     pub uid: String,
     /// vCard version the card was written in and read back as.
     pub version: Version,
-    /// The card as served after the write, typed.
+    /// The card as served after the write; `properties` holds only what no typed field shows.
     pub contact: ContactView,
-    /// Caveats measured after the write. A 4.0 write on a server that renders
-    /// per request reports here how readers of 3.0 receive the card.
+    /// What this write left out, or what apps that read 3.0 may not show of it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -769,14 +777,18 @@ impl CardDavMcpService {
                     let mut scan = birthday_scan::Scan::default();
                     birthday_scan::scan_book(client, &token.0, href, today, params.days, &mut scan)
                         .await?;
-                    return Ok(scan);
+                    return Ok((scan, Vec::new()));
                 }
-                let hrefs = client.readable_books(&token.0).await?;
-                birthday_scan::scan_books(client, &token.0, &hrefs, today, params.days).await
+                let books = client.readable_books(&token.0).await?;
+                let hrefs: Vec<String> = books.iter().map(|book| book.href.clone()).collect();
+                birthday_scan::scan_books(client, &token.0, &hrefs, today, params.days)
+                    .await
+                    .map(|scan| (scan, books))
             }
             .await
             .map_err(map_carddav_err)?;
-            let result = birthdays_result(scan, today, params.days);
+            let (scan, books) = scan;
+            let result = birthdays_result(scan, &books, today, params.days);
             count = Some(result.birthdays.len());
             structured_result(&result)
         }
@@ -831,6 +843,9 @@ impl CardDavMcpService {
                     .readable_books(&token.0)
                     .await
                     .map_err(map_carddav_err)?
+                    .into_iter()
+                    .map(|book| book.href)
+                    .collect()
             };
             let (matches, complete) = self
                 .carddav
@@ -864,7 +879,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Create a contact, or a group with `kind` and `members`, and return it as the server stored it; `warnings` names fields that the server left out. If the card cannot be read back in its version, it is deleted again and the call fails.",
+        description = "Create a contact, or a group with `kind` and `members`, and return it as the server stored it; `warnings` names fields that the server left out or that many apps will not show. If the card cannot be read back in its version, it is deleted again and the call fails.",
         annotations(
             title = "Create contact",
             read_only_hint = false,
@@ -913,7 +928,7 @@ impl CardDavMcpService {
     }
 
     #[tool(
-        description = "Update only the supplied fields of a contact: omitted ones keep their value, `null` removes one. A supplied text or list replaces the whole stored one. So take a text that a list cut from `get_contact` first, and to add an entry send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. Returns the card as the server stored it; `warnings` names fields that the server left out. If it cannot be read back in its version, the previous card is restored and the call fails.",
+        description = "Update only the supplied fields of a contact: omitted ones keep their value, `null` removes one. A supplied text or list replaces the whole stored one. So take a text that a list cut from `get_contact` first, and to add an entry send the existing ones too, for emails and phones from `email_entries` and `phone_entries`, which carry types and labels. Returns the card as the server stored it; `warnings` names fields that the server left out or that many apps will not show. If it cannot be read back in its version, the previous card is restored and the call fails.",
         annotations(
             title = "Update contact",
             read_only_hint = false,
@@ -1246,7 +1261,7 @@ fn write_result(written: contact_write::Written) -> ContactWriteResult {
         etag: written.etag,
         uid: written.uid,
         version: written.version,
-        contact: written.contact,
+        contact: written.contact.without_repeats(),
         warnings: written.warnings,
     }
 }
@@ -1405,7 +1420,7 @@ mod tests {
             ..birthday_scan::Scan::default()
         };
         let today = NaiveDate::from_ymd_opt(2027, 2, 27).unwrap();
-        let answer = serde_json::to_value(birthdays_result(scan, today, 3)).unwrap();
+        let answer = serde_json::to_value(birthdays_result(scan, &[], today, 3)).unwrap();
         assert_eq!(answer["birthdays"][0]["suspicious"], true);
         assert!(answer["birthdays"][1].get("suspicious").is_none());
     }
@@ -1525,7 +1540,18 @@ mod tests {
             unparseable_cards: 1,
             unreadable_books: 1,
         };
-        let result = birthdays_result(scan, today, 3);
+        let book = |id: &str, name: &str| crate::carddav_client::DavAddressBook {
+            href: format!("/dav/card/u/{id}/"),
+            display_name: name.to_owned(),
+            ctag: None,
+            owner: None,
+            shared: false,
+            rights: crate::carddav_client::Rights::Owner,
+            privileges: Vec::new(),
+        };
+        let books = [book("work", "Work"), book("default", "Private")];
+        let result = birthdays_result(scan, &books, today, 3);
+        assert_eq!(result.birthdays[0].address_book.as_deref(), Some("Private"));
         let rows: Vec<(&str, &str, &str, Option<i32>)> = result
             .birthdays
             .iter()

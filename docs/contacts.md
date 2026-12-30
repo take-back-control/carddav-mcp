@@ -35,9 +35,10 @@ Stalwart stores a card's properties, not its bytes, and renders the vCard
 version each reader asks for, its own default for readers that do not ask. A write is
 therefore read back in the version it was written in before it is reported,
 and undone if the server does not serve it so; a 4.0 result says in
-`warnings` how 3.0 readers receive the card. An update
+`warnings` which parts, new with that write, 3.0 readers may not show. An update
 without `version` writes the version the data is in, so nothing else in the
-card is converted. `list_contacts`
+card is converted. One that sets a date without a year or a link to a person is
+written as 3.0 where the card allows it, because most apps show only that form. `list_contacts`
 and `search_contacts` take an optional `version` for the rendering returned.
 [docs/vcard-inventory.md](vcard-inventory.md) lists every property and
 parameter of both RFCs with its handling, and how versions behave on the server.
