@@ -3,6 +3,12 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.5.0 were not published here.
 
+## [Unreleased]
+
+### Fixed
+
+- A change that the server confirms with an empty answer labelled as a web page is no longer reported as an error.
+
 ## [0.8.0] - 2026-12-30
 
 ### Before you upgrade

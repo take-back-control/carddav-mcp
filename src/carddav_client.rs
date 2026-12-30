@@ -1239,7 +1239,11 @@ impl CardDavClient {
             self.evict(token);
             return Err(CardDavError::Unauthorized);
         }
-        if status.is_success() && upstream::is_web_page(response.headers()) {
+        // "No content" has no page, whatever type is written on it.
+        if status.is_success()
+            && status != StatusCode::NO_CONTENT
+            && upstream::is_web_page(response.headers())
+        {
             return Err(CardDavError::WebPage);
         }
         if matches!(status, StatusCode::FORBIDDEN | StatusCode::CONFLICT) {

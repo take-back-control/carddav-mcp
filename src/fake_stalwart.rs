@@ -558,7 +558,7 @@ impl Respond for Responder {
                 state.ctag += 1;
                 state.log_delete(&path);
                 state.deletes.push(path);
-                ResponseTemplate::new(204)
+                ResponseTemplate::new(204).insert_header("content-type", "text/html")
             }
             "PROPFIND" if path == "/.well-known/carddav" => {
                 let xml = format!(
