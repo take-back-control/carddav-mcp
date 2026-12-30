@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::birthday_scan::{display_name, each_card};
 use crate::carddav_client::{CardDavClient, CardDavError, DavAddressBook};
@@ -34,6 +35,9 @@ const MAX_SHARING: usize = 20;
 
 /// Shorter numbers are extensions and short codes.
 const MIN_PHONE_DIGITS: usize = 7;
+
+/// Two syllables are a Korean first name; the family name makes it three.
+const MIN_HANGUL_SYLLABLES: usize = 3;
 
 const TITLES: &[&str] = &["dr", "prof", "mr", "mrs", "ms", "herr", "frau", "ing"];
 
@@ -177,21 +181,26 @@ fn contact(href: String, card: &VCard, address_book: Option<String>) -> Option<D
 }
 
 /// The words of a name in one order, so that `Tan, Anna` is `Anna Tan`.
-fn words(contact: &DuplicateContact) -> BTreeSet<String> {
-    fold(contact.full_name.as_deref().unwrap_or_default())
-        .split(|c: char| !c.is_alphanumeric())
+fn words(name: &str) -> BTreeSet<String> {
+    // A tone mark or a vowel sign belongs to its letter, as in Thai.
+    name.split(|c: char| !c.is_alphanumeric() && !is_combining_mark(c))
         .filter(|word| !word.is_empty() && !TITLES.contains(word))
         .map(str::to_owned)
         .collect()
 }
 
-/// Whether a name says enough to compare by it alone: two words, or a name written without
-/// spaces, as in Chinese.
-fn is_full_name(words: &BTreeSet<String>) -> bool {
-    words.len() > 1
-        || words
-            .iter()
-            .any(|word| word.chars().filter(|c| *c >= '\u{2e80}').count() > 1)
+/// Whether a name says enough to compare by it alone: two words, or a Chinese, Japanese or
+/// Korean name written without a space. `Anne-Marie` is one word here.
+fn is_full_name(name: &str) -> bool {
+    let words = name
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|part| !words(part).is_empty())
+        .count();
+    let count = |wanted: fn(char) -> bool| name.chars().filter(|&c| wanted(c)).count();
+    words > 1
+        || count(|c| matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')) > 1
+        // `fold` takes a syllable apart; each begins with one of these.
+        || count(|c| matches!(c, '\u{1100}'..='\u{1112}')) >= MIN_HANGUL_SYLLABLES
 }
 
 /// `Anna`, `A. Tan` and `Anna Maria Tan` fit `Anna Tan`; `Ben Tan` does not. No name fits all.
@@ -215,13 +224,40 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
     i
 }
 
+/// The pairs among the holders of one address or number that are likely one person. A card that
+/// fits two people who do not fit each other, such as `Tan` beside `Anna Tan` and `Ben Tan`, says
+/// nothing about either.
+fn sharing(
+    holders: &BTreeSet<usize>,
+    names: &[BTreeSet<String>],
+    common: Common,
+) -> Vec<(Common, usize, usize)> {
+    if holders.len() > MAX_SHARING {
+        return Vec::new();
+    }
+    let fits = |a: usize, b: usize| names_fit(&names[a], &names[b]);
+    let mut pairs = Vec::new();
+    for (n, &a) in holders.iter().enumerate() {
+        for &b in holders.iter().skip(n + 1) {
+            if fits(a, b) && holders.iter().all(|&c| fits(a, c) == fits(b, c)) {
+                pairs.push((common, a, b));
+            }
+        }
+    }
+    pairs
+}
+
 fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
-    let names: Vec<BTreeSet<String>> = contacts.iter().map(words).collect();
+    let folded: Vec<String> = contacts
+        .iter()
+        .map(|contact| fold(contact.full_name.as_deref().unwrap_or_default()))
+        .collect();
+    let names: Vec<BTreeSet<String>> = folded.iter().map(|name| words(name)).collect();
     let mut by_name: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
     let mut by_email: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (i, contact) in contacts.iter().enumerate() {
-        if is_full_name(&names[i]) {
+        if is_full_name(&folded[i]) {
             by_name.entry(&names[i]).or_default().push(i);
         }
         for email in contact.emails.iter().filter(|email| email.contains('@')) {
@@ -235,24 +271,12 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
             }
         }
     }
-    let mut pairs: Vec<(usize, usize, Common)> = Vec::new();
+    let mut pairs: Vec<(Common, usize, usize)> = Vec::new();
     for same in by_name.values() {
-        pairs.extend(same.windows(2).map(|two| (two[0], two[1], Common::Name)));
+        pairs.extend(same.windows(2).map(|two| (Common::Name, two[0], two[1])));
     }
-    let mut shared = |holders: &BTreeSet<usize>, common| {
-        if holders.len() > MAX_SHARING {
-            return;
-        }
-        for (n, &a) in holders.iter().enumerate() {
-            for &b in holders.iter().skip(n + 1) {
-                if names_fit(&names[a], &names[b]) {
-                    pairs.push((a, b, common));
-                }
-            }
-        }
-    };
     for holders in by_email.values() {
-        shared(holders, Common::Email);
+        pairs.extend(sharing(holders, &names, Common::Email));
     }
     for (number, holders) in &by_phone {
         // `+49 171 2345678` and `0171 2345678`: the same but for a country code.
@@ -260,19 +284,32 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         for short in (1..=3).filter_map(|code| number.get(code..)) {
             holders.extend(by_phone.get(short).into_iter().flatten());
         }
-        shared(&holders, Common::Phone);
+        pairs.extend(sharing(&holders, &names, Common::Phone));
     }
+    // The same answer each time, whatever the order of the maps: names first.
+    pairs.sort_unstable_by_key(|&(common, a, b)| (std::cmp::Reverse(common), a, b));
 
     let mut parents: Vec<usize> = (0..contacts.len()).collect();
-    for &(a, b, _) in &pairs {
-        let (a, b) = (root(&mut parents, a), root(&mut parents, b));
-        parents[a.max(b)] = a.min(b);
-    }
+    // The different names in each group. All of them must fit, or `Anna` would join
+    // `Anna Tan` to `Anna Lim`.
+    let mut known: Vec<BTreeSet<&BTreeSet<String>>> =
+        names.iter().map(|name| BTreeSet::from([name])).collect();
     let mut same: HashMap<usize, BTreeSet<Common>> = HashMap::new();
-    for &(a, _, common) in &pairs {
-        same.entry(root(&mut parents, a))
-            .or_default()
-            .insert(common);
+    for (common, a, b) in pairs {
+        let (a, b) = (root(&mut parents, a), root(&mut parents, b));
+        let (first, second) = (a.min(b), a.max(b));
+        if first != second {
+            let fits = |name| known[second].iter().all(|other| names_fit(name, other));
+            if !known[first].iter().all(|name| fits(name)) {
+                continue;
+            }
+            parents[second] = first;
+            let joined = std::mem::take(&mut known[second]);
+            known[first].extend(joined);
+            let joined = same.remove(&second).unwrap_or_default();
+            same.entry(first).or_default().extend(joined);
+        }
+        same.entry(first).or_default().insert(common);
     }
     let mut members: HashMap<usize, Vec<DuplicateContact>> = HashMap::new();
     for (i, contact) in contacts.into_iter().enumerate() {
@@ -342,6 +379,12 @@ mod tests {
                 person("Dr. Gross, Jurgen", "", ""),
             ),
             (person("王小明", "", ""), person("王小明", "", "")),
+            (person("김민수", "", ""), person("김민수", "", "")),
+            (person("山田さくら", "", ""), person("山田さくら", "", "")),
+            (
+                person("Anne-Marie Low", "", ""),
+                person("Low, Anne Marie", "", ""),
+            ),
             (
                 person("Anna", "anna@x.test", ""),
                 person("Anna Tan", "a@y.test Anna@X.test", ""),
@@ -373,6 +416,11 @@ mod tests {
             ),
             // A first name alone says nothing.
             (person("Anna", "", ""), person("Anna", "", "")),
+            (person("Anne-Marie", "", ""), person("Anne-Marie", "", "")),
+            (person("น้อย", "", ""), person("น้อย", "", "")),
+            (person("कृष्ण", "", ""), person("कृष्ण", "", "")),
+            (person("さくら", "", ""), person("さくら", "", "")),
+            (person("민수", "", ""), person("민수", "", "")),
             (person("", "", ""), person("", "", "")),
             // An extension, and two numbers that differ in more than the country code.
             (person("Anna", "", "4711"), person("Anna", "", "4711")),
@@ -388,6 +436,28 @@ mod tests {
             .map(|i| person("Anna", &format!("{i}@x.test"), "+65 6123 4567"))
             .collect();
         assert!(found(&office).is_empty());
+    }
+
+    #[test]
+    fn a_vague_card_joins_no_two_people() {
+        let family = "+65 6123 4567";
+        for vague in ["Tan", "", "T."] {
+            let contacts = [
+                person("Anna Tan", "", family),
+                person("Ben Tan", "", family),
+                person(vague, "", family),
+            ];
+            assert!(found(&contacts).is_empty(), "{vague}");
+        }
+        // Nor over two different addresses: `Anna` stays with the first.
+        let contacts = [
+            person("Anna Tan", "a@x.test", ""),
+            person("Anna", "a@x.test b@x.test", ""),
+            person("Anna Lim", "b@x.test", ""),
+        ];
+        let groups = found(&contacts);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, ["Anna Tan", "Anna"]);
     }
 
     #[test]
