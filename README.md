@@ -12,6 +12,7 @@ for services you run or own.
 |---|---|---|
 | `create_contact` | write · additive | Create a contact in an address book as vCard 3.0 (default) or 4.0 (`contact.version`). |
 | `delete_contact` | write · destructive | Permanently delete one CardDAV contact by href, optionally requiring its current ETag. |
+| `find_duplicate_contacts` | read | List contacts that are likely the same person, by name, email or phone, across one or all address books. |
 | `get_contact` | read | Fetch one contact by href, in the server's default vCard rendering or in `version`. |
 | `list_address_books` | read | List every address book the user can reach, their own and the ones shared with them, each with `owner`, `shared` and `rights`. |
 | `list_contacts` | read | List contacts in one address book, one page at a time in href order, with `next_cursor` for the following page. |

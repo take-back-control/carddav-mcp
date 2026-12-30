@@ -91,40 +91,62 @@ pub async fn scan_book(
     days: u32,
     scan: &mut Scan,
 ) -> Result<(), CardDavError> {
+    each_card(
+        client,
+        token,
+        book_href,
+        BIRTHDAY_PROPERTIES,
+        |href, card| {
+            scan.scanned += 1;
+            let Some(card) = card else {
+                scan.unparseable_cards += 1;
+                return;
+            };
+            let Some(property) = card.find("BDAY") else {
+                return;
+            };
+            let Some(bday) = birthday::parse_property(property) else {
+                scan.unparseable_birthdays += 1;
+                return;
+            };
+            // The window decision lives in `birthday::within_window` and is
+            // made nowhere else.
+            let Some(days_until) = birthday::within_window(&bday, today, days) else {
+                return;
+            };
+            scan.found.push(Found {
+                book_href: book_href.to_owned(),
+                href,
+                uid: card.text("UID"),
+                full_name: display_name(&card),
+                birthday: bday,
+                days_until,
+            });
+        },
+    )
+    .await
+}
+
+/// Hand every card of one book to `see`, with only `properties` and a page at
+/// a time. `None` is a card that does not parse.
+pub async fn each_card(
+    client: &CardDavClient,
+    token: &str,
+    book_href: &str,
+    properties: &[&str],
+    mut see: impl FnMut(String, Option<VCard>) + Send,
+) -> Result<(), CardDavError> {
     let listing = client.list_contact_refs(token, book_href).await?;
     let mut hrefs: Vec<String> = listing.members.into_iter().map(|r| r.href).collect();
     hrefs.sort();
     hrefs.dedup();
     for page in hrefs.chunks(SCAN_PAGE) {
         let contacts = client
-            .multiget_contact_properties(token, book_href, page, BIRTHDAY_PROPERTIES, SCAN_VERSION)
+            .multiget_contact_properties(token, book_href, page, properties, SCAN_VERSION)
             .await?;
         for contact in contacts {
-            scan.scanned += 1;
-            let Ok(card) = VCard::parse(&ensure_version(&contact.vcard)) else {
-                scan.unparseable_cards += 1;
-                continue;
-            };
-            let Some(property) = card.find("BDAY") else {
-                continue;
-            };
-            let Some(bday) = birthday::parse_property(property) else {
-                scan.unparseable_birthdays += 1;
-                continue;
-            };
-            // The window decision lives in `birthday::within_window` and is
-            // made nowhere else.
-            let Some(days_until) = birthday::within_window(&bday, today, days) else {
-                continue;
-            };
-            scan.found.push(Found {
-                book_href: book_href.to_owned(),
-                href: contact.href,
-                uid: card.text("UID"),
-                full_name: display_name(&card),
-                birthday: bday,
-                days_until,
-            });
+            let card = VCard::parse(&ensure_version(&contact.vcard)).ok();
+            see(contact.href, card);
         }
     }
     Ok(())
@@ -133,7 +155,7 @@ pub async fn scan_book(
 /// `FN`, or the given and family names from `N` when `FN` is absent or
 /// empty: a card without `FN` is invalid but exists, and its birthday is
 /// still a birthday.
-fn display_name(card: &VCard) -> Option<String> {
+pub fn display_name(card: &VCard) -> Option<String> {
     let view = typed::view(card);
     view.full_name
         .filter(|name| !name.trim().is_empty())

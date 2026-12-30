@@ -15,6 +15,7 @@ mod contact_page;
 mod contact_search;
 mod contact_sync;
 mod contact_write;
+mod duplicates;
 mod error_page;
 mod fold;
 mod last_used;
@@ -671,6 +672,12 @@ mod tests {
                 found.contains(&format!(r#""unreadable_books":{}"#, u8::from(!complete))),
                 "{found}"
             );
+            let found = call_tool(&dav, "find_duplicate_contacts", serde_json::json!({})).await;
+            assert!(found.contains(r#""contacts_scanned":1"#), "{found}");
+            assert!(
+                found.contains(&format!(r#""unreadable_books":{}"#, u8::from(!complete))),
+                "{found}"
+            );
             // Asked for by name, the refusal is the answer.
             for (tool, arguments) in [
                 (
@@ -679,6 +686,10 @@ mod tests {
                 ),
                 (
                     "upcoming_birthdays",
+                    serde_json::json!({"addressbook_href": "/dav/card/o/team/"}),
+                ),
+                (
+                    "find_duplicate_contacts",
                     serde_json::json!({"addressbook_href": "/dav/card/o/team/"}),
                 ),
             ] {

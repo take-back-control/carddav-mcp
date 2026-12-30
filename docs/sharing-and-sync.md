@@ -41,11 +41,11 @@ succeed is, for grants made over DAV, `write` in `privileges`.
 
 | tool | needs |
 | --- | --- |
-| `list_contacts`, `search_contacts`, `get_contact`, `sync_contacts`, `upcoming_birthdays` | `read` |
+| `list_contacts`, `search_contacts`, `get_contact`, `sync_contacts`, `upcoming_birthdays`, `find_duplicate_contacts` | `read` |
 | `create_contact`, `update_contact` | `read` and `write-content` |
 | `delete_contact` | `read` and `write` |
 
-Without an `addressbook_href`, `search_contacts` and `upcoming_birthdays` read
+Without an `addressbook_href`, `search_contacts`, `upcoming_birthdays` and `find_duplicate_contacts` read
 every book that grants `read`. A book the server refuses after listing it is
 skipped, and the answer says so: `complete` is false, or `unreadable_books`
 counts it.

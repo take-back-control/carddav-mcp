@@ -5,6 +5,7 @@
 .c .r{color:var(--fg2);text-align:right;font-variant-numeric:tabular-nums}.soon .r{color:var(--accent);font-weight:600}
 .c dl{display:grid;grid-template-columns:110px minmax(0,1fr);gap:6px 12px;margin:8px 6px 16px 58px}.c dt{color:var(--fg2)}.c dd{margin:0;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 input{font:inherit;color:inherit;background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-height:34px;width:200px;max-width:100%}
+.g{margin-top:18px}.g h2{margin:0 6px 6px;font-size:13px;font-weight:550;color:var(--fg2)}
 .warn{display:inline-block;margin:6px 6px 0 58px;padding:4px 10px;border-radius:6px;background:var(--now);color:var(--on-now);font-size:13px}
 .warn.small{margin:2px 0;padding:0 7px;font-size:12px}
 @media (max-width:480px){p.warn{margin-left:6px}.c dl{margin-left:6px;grid-template-columns:86px minmax(0,1fr)}input{width:100%}}

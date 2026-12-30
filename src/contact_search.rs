@@ -127,7 +127,7 @@ impl Query {
 
 /// The digits that identify a number: without the leading zeros and the `(0)`
 /// of `+49 (0)171 2345678`.
-fn digits(text: &str) -> String {
+pub fn digits(text: &str) -> String {
     let digits: String = text
         .replace("(0)", "")
         .chars()

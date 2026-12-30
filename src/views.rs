@@ -48,6 +48,7 @@ const VIEWS: &[View] = &[View {
         "search_contacts",
         "get_contact",
         "upcoming_birthdays",
+        "find_duplicate_contacts",
     ],
 }];
 

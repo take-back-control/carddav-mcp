@@ -30,11 +30,20 @@ function birthdays(list) {
       : h("p", { class: "note" }, "No birthdays in this period."),
     missing ? h("p", { class: "muted" }, "Some contacts could not be read, so birthdays may be missing.") : ""];
 }
+function duplicates(d) {
+  const missing = d.unparseable_cards + d.unreadable_books;
+  return [h("header", { class: "top" }, h("div", {}, h("h1", {}, "Likely the same person"), h("span", { class: "muted" }, d.total > d.duplicates.length ? `${d.duplicates.length} of ${d.total}` : `${d.total} found`))),
+    d.duplicates.length ? d.duplicates.map((group, g) => h("section", { class: "g" }, h("h2", {}, "Same " + group.same.join(" and ")),
+      group.contacts.map((c, i) => person(c, `${g}-${i}`, [c.address_book, c.emails?.[0] || c.phones?.[0]].filter(Boolean).join(" · ")))))
+      : h("p", { class: "note" }, "No contacts look like the same person."),
+    missing ? h("p", { class: "muted" }, "Some contacts could not be read and were not compared.") : ""];
+}
 const plain = (text) => String(text).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 function draw(focus) {
   const d = state.data;
   if (!d) return;
   if (d.birthdays) return show(...birthdays(d.birthdays).flat());
+  if (d.duplicates) { show(...duplicates(d).flat()); return focusOn(focus); }
   const all = d.contacts || [d.contact ? { ...d, ...d.contact } : d], want = plain(state.find);
   if (all.length === 1 && !d.contacts) state.open = "0";
   const found = all.map((c, i) => [c, String(i)]).filter(([c]) => !want || plain([nameOf(c), c.organization, ...(c.emails || []), ...(c.phones || [])].join(" ")).includes(want));
