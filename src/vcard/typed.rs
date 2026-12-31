@@ -1047,7 +1047,8 @@ pub struct ContactPatch {
     /// vCard 4.0 only.
     #[serde(default)]
     pub gender: Patch<Gender>,
-    /// `individual`, `group`, `org` or `location`.
+    /// `individual`, `group`, `org` or `location`. `org` and `location` need `version`
+    /// 4.0; a new contact gets it when `version` is left out.
     #[serde(default)]
     pub kind: Patch<String>,
     /// For a `group`: the bare `uid` of every contact in it, the present members as well.

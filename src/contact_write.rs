@@ -85,10 +85,24 @@ pub async fn create(
     fields: &ContactPatch,
     now: DateTime<Utc>,
 ) -> Result<Written, ErrorData> {
-    let version = fields.version.unwrap_or(Version::V3);
+    let mut fields = fields.clone();
+    let kind = match &fields.kind {
+        Patch::Set(kind) => kind.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let version = fields.version.unwrap_or(match kind.as_str() {
+        "" | "group" => Version::V3,
+        // What every contact is that says nothing else.
+        "individual" => {
+            fields.kind = Patch::Keep;
+            Version::V3
+        }
+        // Version 3.0 has no others.
+        _ => Version::V4,
+    });
     let uid = fields.uid.clone().unwrap_or_else(generate_uid);
     typed::validate_uid(&uid).map_err(map_vcard_err)?;
-    let card = vcard_patch::create(fields, version, &uid, now).map_err(map_vcard_err)?;
+    let card = vcard_patch::create(&fields, version, &uid, now).map_err(map_vcard_err)?;
     let vcard = card.serialize();
     if vcard.len() > MAX_VCARD_BYTES {
         return Err(ErrorData::invalid_params(
@@ -754,6 +768,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message.contains("needs `contact.full_name`"));
+    }
+
+    #[tokio::test]
+    async fn a_kind_takes_the_version_that_has_it() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        for (kind, version) in [
+            ("org", Version::V4),
+            ("Location", Version::V4),
+            ("individual", Version::V3),
+            ("group", Version::V3),
+        ] {
+            let fields = patch(&format!(r#"{{"full_name": "Homely", "kind": "{kind}"}}"#));
+            let written = create(&fake.client(), TOKEN, BOOK, &fields, now())
+                .await
+                .unwrap();
+            assert_eq!(written.version, version, "{kind}");
+        }
+        let fields = patch(r#"{"full_name": "Homely", "kind": "org", "version": "3.0"}"#);
+        let error = create(&fake.client(), TOKEN, BOOK, &fields, now())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("not representable"));
     }
 
     #[tokio::test]
