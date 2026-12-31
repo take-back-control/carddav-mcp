@@ -430,6 +430,33 @@ fn by_name_only(pairs: &[(Common, usize, usize)], parents: &mut [usize]) -> BTre
     others
 }
 
+type ByWords<'a> = HashMap<&'a BTreeSet<String>, Vec<usize>>;
+
+/// `Müller` beside each `Mueller`; those of one spelling are paired already.
+fn umlaut_pairs(by_name: &ByWords, by_umlaut: &ByWords) -> Vec<(Common, usize, usize)> {
+    let mut pairs = Vec::new();
+    for (words, umlauts) in by_umlaut {
+        let first = by_name.get(words).and_then(|others| others.first());
+        pairs.extend(
+            umlauts
+                .iter()
+                .zip(umlauts.iter().skip(1).chain(first))
+                .map(|(&one, &other)| (Common::Name, one.min(other), one.max(other))),
+        );
+        // One pair can fail, as `Herr` against `Frau`: each also beside its neighbours.
+        let others = by_name.get(words).into_iter().flatten();
+        let both: Vec<usize> = umlauts
+            .iter()
+            .chain(others)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        pairs.extend(both.windows(2).map(|two| (Common::Name, two[0], two[1])));
+    }
+    pairs
+}
+
 fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     let folded: Vec<String> = contacts
         .iter()
@@ -439,8 +466,8 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         .iter()
         .map(|contact| Name::read(contact.full_name.as_deref().unwrap_or_default()))
         .collect();
-    let mut by_name: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
-    let mut by_umlaut: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
+    let mut by_name: ByWords = HashMap::new();
+    let mut by_umlaut: ByWords = HashMap::new();
     let mut by_email: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (i, contact) in contacts.iter().enumerate() {
@@ -465,16 +492,7 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     for same in by_name.values() {
         pairs.extend(same.windows(2).map(|two| (Common::Name, two[0], two[1])));
     }
-    // `Müller` beside each `Mueller`; those of one spelling are paired already.
-    for (words, umlauts) in &by_umlaut {
-        let first = by_name.get(words).and_then(|others| others.first());
-        pairs.extend(
-            umlauts
-                .iter()
-                .zip(umlauts.iter().skip(1).chain(first))
-                .map(|(&one, &other)| (Common::Name, one.min(other), one.max(other))),
-        );
-    }
+    pairs.extend(umlaut_pairs(&by_name, &by_umlaut));
     for holders in by_email.values() {
         pairs.extend(sharing(holders, holders, &names, Common::Email));
     }
@@ -720,6 +738,15 @@ mod tests {
             .collect();
         let count: usize = found(&zoes).iter().map(|(names, _)| names.len()).sum();
         assert_eq!(count, 4, "{:?}", found(&zoes));
+        let two = [
+            person("Herr Andrea Mueller", "", "1"),
+            person("Frau Andrea Mueller", "", "2"),
+            person("Frau Andrea Müller", "", "3"),
+        ];
+        assert_eq!(
+            found(&two)[0].0,
+            ["Frau Andrea Mueller", "Frau Andrea Müller"]
+        );
         let family = ["Анна Иванова", "Анна", "Anna Ivanova", "Boris Ivanov"];
         let family: Vec<_> = family
             .iter()

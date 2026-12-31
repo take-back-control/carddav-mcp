@@ -295,6 +295,11 @@ pub struct ContactView {
     pub given_name: Option<String>,
     pub family_name: Option<String>,
     pub name: Option<StructuredName>,
+    /// How the given name is said, or in Latin letters. Apple devices show and sort by it.
+    pub phonetic_given_name: Option<String>,
+    pub phonetic_family_name: Option<String>,
+    /// The former family name.
+    pub maiden_name: Option<String>,
     pub nicknames: Vec<String>,
     /// Email addresses, values only; see `email_entries` for types and labels.
     pub emails: Vec<String>,
@@ -348,6 +353,9 @@ impl ContactView {
             &mut self.full_name,
             &mut self.given_name,
             &mut self.family_name,
+            &mut self.phonetic_given_name,
+            &mut self.phonetic_family_name,
+            &mut self.maiden_name,
             &mut self.organization,
             &mut self.title,
             &mut self.role,
@@ -418,6 +426,9 @@ pub fn view(card: &VCard) -> ContactView {
         version: Some(version),
         uid: card.text("UID"),
         full_name: card.text("FN"),
+        phonetic_given_name: card.text(apple::PHONETIC_GIVEN_NAME),
+        phonetic_family_name: card.text(apple::PHONETIC_FAMILY_NAME),
+        maiden_name: card.text(apple::MAIDEN_NAME),
         title: card.text("TITLE"),
         role: card.text("ROLE"),
         note: card.text("NOTE"),
@@ -542,7 +553,19 @@ impl ContactView {
             "PRODID",
         ];
         let mut shown_once = vec![
-            "UID", "FN", "N", "ORG", "TITLE", "ROLE", "NOTE", "REV", "PHOTO", "GENDER",
+            "UID",
+            "FN",
+            "N",
+            "ORG",
+            "TITLE",
+            "ROLE",
+            "NOTE",
+            "REV",
+            "PHOTO",
+            "GENDER",
+            apple::PHONETIC_GIVEN_NAME,
+            apple::PHONETIC_FAMILY_NAME,
+            apple::MAIDEN_NAME,
         ];
         if self.kind.is_some() {
             shown_once.extend(["KIND", apple::KIND]);
@@ -977,6 +1000,15 @@ pub struct ContactPatch {
     pub name_prefixes: Patch<String>,
     #[serde(default)]
     pub name_suffixes: Patch<String>,
+    /// How the given name is said, or in Latin letters: `Yulia` for `Юлия`. Apple devices show
+    /// and sort by it, and a search finds it.
+    #[serde(default)]
+    pub phonetic_given_name: Patch<String>,
+    #[serde(default)]
+    pub phonetic_family_name: Patch<String>,
+    /// The former family name; a search finds it.
+    #[serde(default)]
+    pub maiden_name: Patch<String>,
     /// Also for the whole name in another script, so that a search finds it.
     #[serde(default)]
     pub nicknames: Patch<Vec<String>>,
@@ -1033,9 +1065,7 @@ pub struct ContactPatch {
     pub photo: Patch<Media>,
     /// Any other property by name, such as an Instagram profile: `{"name": "X-SOCIALPROFILE",
     /// "params": {"TYPE": ["instagram"]}, "value": "https://www.instagram.com/ada"}`. Replaces all
-    /// stored ones of that name. Not for what a field above holds. Apple devices show and sort by
-    /// how a name is said in `X-PHONETIC-FIRST-NAME` and `X-PHONETIC-LAST-NAME`, and have the
-    /// former family name in `X-MAIDENNAME`; a search finds all three.
+    /// stored ones of that name. Not for what a field above holds.
     #[serde(default)]
     pub set_properties: Vec<PropertyView>,
     /// Property names to remove, such as `["X-SOCIALPROFILE", "TZ"]`.
@@ -1059,7 +1089,22 @@ pub fn managed_names(patch: &ContactPatch) -> Vec<(&'static str, Vec<&'static st
     {
         owned.push(("given_name/family_name", vec!["N"]));
     }
-    let simple: [(&'static str, bool, Vec<&'static str>); 17] = [
+    let simple: [(&'static str, bool, Vec<&'static str>); 20] = [
+        (
+            "phonetic_given_name",
+            patch.phonetic_given_name.is_keep(),
+            vec![apple::PHONETIC_GIVEN_NAME],
+        ),
+        (
+            "phonetic_family_name",
+            patch.phonetic_family_name.is_keep(),
+            vec![apple::PHONETIC_FAMILY_NAME],
+        ),
+        (
+            "maiden_name",
+            patch.maiden_name.is_keep(),
+            vec![apple::MAIDEN_NAME],
+        ),
         ("nicknames", patch.nicknames.is_keep(), vec!["NICKNAME"]),
         ("emails", patch.emails.is_keep(), vec!["EMAIL"]),
         ("phones", patch.phones.is_keep(), vec!["TEL"]),
@@ -1108,6 +1153,31 @@ pub fn managed_names(patch: &ContactPatch) -> Vec<(&'static str, Vec<&'static st
     owned
 }
 
+fn validate_texts(patch: &ContactPatch) -> Result<(), VcardError> {
+    for (field, value) in [
+        ("given_name", &patch.given_name),
+        ("family_name", &patch.family_name),
+        ("additional_names", &patch.additional_names),
+        ("name_prefixes", &patch.name_prefixes),
+        ("name_suffixes", &patch.name_suffixes),
+        ("phonetic_given_name", &patch.phonetic_given_name),
+        ("phonetic_family_name", &patch.phonetic_family_name),
+        ("maiden_name", &patch.maiden_name),
+        ("organization", &patch.organization),
+        ("title", &patch.title),
+        ("role", &patch.role),
+        ("kind", &patch.kind),
+    ] {
+        if let Patch::Set(value) = value {
+            check_len(field, Some(value), MAX_FIELD_BYTES)?;
+        }
+    }
+    if let Patch::Set(note) = &patch.note {
+        check_len("note", Some(note), MAX_NOTE_BYTES)?;
+    }
+    Ok(())
+}
+
 /// Validate sizes, shapes and conflicts before any network call, so a
 /// rejected input never reaches the stored card.
 pub fn validate(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
@@ -1121,24 +1191,7 @@ pub fn validate(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
     }
     validate_full_name(patch, create)?;
     check_len("full_name", patch.full_name.as_deref(), MAX_FIELD_BYTES)?;
-    for (field, value) in [
-        ("given_name", &patch.given_name),
-        ("family_name", &patch.family_name),
-        ("additional_names", &patch.additional_names),
-        ("name_prefixes", &patch.name_prefixes),
-        ("name_suffixes", &patch.name_suffixes),
-        ("organization", &patch.organization),
-        ("title", &patch.title),
-        ("role", &patch.role),
-        ("kind", &patch.kind),
-    ] {
-        if let Patch::Set(value) = value {
-            check_len(field, Some(value), MAX_FIELD_BYTES)?;
-        }
-    }
-    if let Patch::Set(note) = &patch.note {
-        check_len("note", Some(note), MAX_NOTE_BYTES)?;
-    }
+    validate_texts(patch)?;
     if let Patch::Set(members) = &patch.members {
         if members.len() > MAX_MEMBERS {
             return Err(VcardError::Invalid(format!(

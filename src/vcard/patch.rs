@@ -117,6 +117,13 @@ fn apply_identity(card: &mut VCard, patch: &ContactPatch, ctx: &mut Context) {
     );
     patch_org(card, patch, &mut ctx.touched);
 
+    for (name, value) in [
+        (apple::PHONETIC_GIVEN_NAME, &patch.phonetic_given_name),
+        (apple::PHONETIC_FAMILY_NAME, &patch.phonetic_family_name),
+        (apple::MAIDEN_NAME, &patch.maiden_name),
+    ] {
+        set_text(card, name, value, &mut ctx.touched);
+    }
     set_list(card, "NICKNAME", &patch.nicknames, &mut ctx.touched);
     set_list(card, "CATEGORIES", &patch.categories, &mut ctx.touched);
     set_text(card, "TITLE", &patch.title, &mut ctx.touched);
@@ -467,7 +474,10 @@ fn apply_members(
 /// before any conversion or set. Running them again afterwards is harmless,
 /// so the per-field code below keeps its `Clear` arms for clarity.
 fn apply_removals(card: &mut VCard, patch: &ContactPatch, touched: &mut Vec<String>) {
-    let cleared: [(&Patch<String>, &[&str]); 7] = [
+    let cleared: [(&Patch<String>, &[&str]); 10] = [
+        (&patch.phonetic_given_name, &[apple::PHONETIC_GIVEN_NAME]),
+        (&patch.phonetic_family_name, &[apple::PHONETIC_FAMILY_NAME]),
+        (&patch.maiden_name, &[apple::MAIDEN_NAME]),
         (&patch.title, &["TITLE"]),
         (&patch.role, &["ROLE"]),
         (&patch.note, &["NOTE"]),
@@ -1248,6 +1258,32 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, VcardError::Invalid(_)), "{error}");
         assert_eq!(card, before, "a rejected patch leaves the card untouched");
+    }
+
+    #[test]
+    fn how_a_name_is_said_and_a_former_one_are_fields() {
+        let mut card = apple();
+        let names = r#"{"phonetic_given_name": "Yulia", "phonetic_family_name": " Ivanova ",
+            "maiden_name": "Smirnova; now Ivanova"}"#;
+        apply(&mut card, &patch_json(names), now()).unwrap();
+        assert_eq!(card.find("X-PHONETIC-FIRST-NAME").unwrap().value, "Yulia");
+        let view = typed::view(&card);
+        assert_eq!(view.phonetic_given_name.as_deref(), Some("Yulia"));
+        assert_eq!(view.phonetic_family_name.as_deref(), Some("Ivanova"));
+        assert_eq!(view.maiden_name.as_deref(), Some("Smirnova; now Ivanova"));
+        let is_said_twice = |property: &PropertyView| {
+            property.name.starts_with("X-PHONETIC") || property.name == "X-MAIDENNAME"
+        };
+        assert!(!view.without_repeats().properties.iter().any(is_said_twice));
+        // One name for a value in one call.
+        let both = r#"{"maiden_name": "A", "remove_properties": ["X-MAIDENNAME"]}"#;
+        assert!(typed::validate(&patch_json(both), false).is_err());
+        let gone =
+            r#"{"phonetic_given_name": null, "phonetic_family_name": "", "maiden_name": null}"#;
+        apply(&mut card, &patch_json(gone), now()).unwrap();
+        let view = typed::view(&card);
+        assert_eq!(view.phonetic_given_name.or(view.maiden_name), None);
+        assert_eq!(view.phonetic_family_name, None);
     }
 
     #[test]

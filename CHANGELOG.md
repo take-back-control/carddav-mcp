@@ -9,6 +9,7 @@ semantic versioning. Versions before 0.5.0 were not published here.
 
 - `find_duplicate_contacts` lists contacts that are likely the same person, by name, email or phone, across all address books. It changes nothing.
 - `search_contacts` gives the names and addresses of the people in a group it finds, in `people_in_groups`, and the contacts view shows them. `people_missing` says when some were not found.
+- `phonetic_given_name`, `phonetic_family_name` and `maiden_name` are fields of a contact: how a name is said, and a former family name. Before, they had to be set as properties.
 - `search_contacts` also finds contacts by category, by how a name is said (`X-PHONETIC-FIRST-NAME`, `X-PHONETIC-LAST-NAME`) and by a former family name (`X-MAIDENNAME`).
 
 ### Changed

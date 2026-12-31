@@ -17,7 +17,7 @@ function people(c) {
   return [...found.map((one) => [one.name, one.email].filter(Boolean).join(", ")), more > 0 && (found.length ? `and ${more} more` : `${more} ${more === 1 ? "person" : "people"}`)].filter(Boolean).join("\n");
 }
 function details(c) {
-  const rows = [["Email", lines(c.email_entries, c.emails)], ["Phone", lines(c.phone_entries, c.phones)], ["Work", [c.title, c.role, c.organization, ...(c.organization_units || [])].filter(Boolean).join(", ")],
+  const rows = [["Pronounced", [c.phonetic_given_name, c.phonetic_family_name].filter(Boolean).join(" ")], ["Former name", c.maiden_name], ["Email", lines(c.email_entries, c.emails)], ["Phone", lines(c.phone_entries, c.phones)], ["Work", [c.title, c.role, c.organization, ...(c.organization_units || [])].filter(Boolean).join(", ")],
     ["Address", (c.addresses || []).map(postal).filter(Boolean).join("\n\n")], ["Birthday", birthday(c.birthday)], ["Anniversary", birthday(c.anniversary)], ["Web", (c.urls || []).map((u) => u.value).join("\n")],
     ["People", people(c)], ["Groups", (c.categories || []).join(", ")], ["Note", c.note], ["Problem", c.parse_error]].filter(([, value]) => value);
   return [(c.suspicious || (state.data.suspicious && c.members?.length > 0)) && h("p", { class: "warn" }, "This contact contains text that tries to give an AI assistant orders or to look like something else."), h("dl", {}, rows.length ? rows.map(([k, v]) => [h("dt", {}, k), h("dd", {}, v)]) : h("dd", {}, "No more details."))];

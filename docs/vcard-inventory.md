@@ -114,6 +114,7 @@ Typed: the input/output field, or `properties` when there is none.
 | `FN` | text | `full_name` | same | Required on create; cannot be cleared. |
 | `N` | structured(5) | `given_name`, `family_name`, `additional_names`, `name_prefixes`, `name_suffixes`; read also `name` | same | Always written on create (RFC 2426 requires it). `SORT-AS` ↔ `SORT-STRING`. |
 | `NICKNAME` | list | `nicknames` | same | |
+| `X-PHONETIC-FIRST-NAME`, `X-PHONETIC-LAST-NAME`, `X-MAIDENNAME` | text | `phonetic_given_name`, `phonetic_family_name`, `maiden_name` | same | Apple's names for them. |
 | `PHOTO` | raw | `photo` (`uri` or `data_base64` + `media_type`) | `ENCODING=b;TYPE=JPEG` ↔ `data:image/jpeg;base64,` | `MEDIATYPE` ↔ `TYPE`. Read reports `inline_bytes`; in `properties` embedded data is replaced by `<N base64 bytes omitted>`; no tool returns the bytes, and writing that placeholder back is refused. |
 | `BDAY` | raw | `birthday` (`YYYY-MM-DD` or `--MM-DD`) | `1996-04-15`; year-less as `BDAY;X-APPLE-OMIT-YEAR=1604:1604-04-15` | 4.0 writes basic ISO `19960415` / `--0415`. Read normalizes both. `VALUE=text` is not a date. A stored time part upgrades to basic form (`19960415T090000Z`) and is **refused** downgrading. |
 | `ANNIVERSARY` | raw | `anniversary` | `itemN.X-ABDATE` + `itemN.X-ABLabel:_$!<Anniversary>!$_` | Only the Anniversary-labelled `X-ABDATE` is removed or replaced; other `X-ABDATE` stay, though `anniversary` and a `set_properties` entry for `X-ABDATE` in one call are refused as a conflict. A time part is **refused** downgrading. |
