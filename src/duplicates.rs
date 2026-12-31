@@ -327,27 +327,27 @@ fn sharing(
     if around.len() > MAX_SHARING {
         return Vec::new();
     }
-    let fits = |a: usize, b: usize| {
-        if common == Common::Email {
-            names[a].may_be(&names[b])
-        } else {
-            names[a].fits(&names[b])
-        }
-    };
-    let clear: BTreeSet<usize> = holders
-        .iter()
-        .copied()
-        .filter(|&card| {
+    let clear = |fits: fn(&Name, &Name) -> bool| -> BTreeSet<usize> {
+        let fits = |a: usize, b: usize| fits(&names[a], &names[b]);
+        let is_clear = |card: &usize| {
             let fuller: Vec<usize> = around
                 .iter()
                 .copied()
                 .filter(|&other| {
-                    fits(card, other) && !names[other].words.is_subset(&names[card].words)
+                    fits(*card, other) && !names[other].words.is_subset(&names[*card].words)
                 })
                 .collect();
             fuller.iter().all(|&a| fuller.iter().all(|&b| fits(a, b)))
-        })
-        .collect();
+        };
+        holders.iter().copied().filter(is_clear).collect()
+    };
+    let clear_names = clear(Name::fits);
+    // Names in another script must not hide who fits within one.
+    let clear_scripts = if common == Common::Email {
+        clear(Name::may_be)
+    } else {
+        BTreeSet::new()
+    };
     let mut pairs = Vec::new();
     for (n, &a) in holders.iter().enumerate() {
         for &b in holders.iter().skip(n + 1) {
@@ -355,7 +355,9 @@ fn sharing(
             let (one, other) = (&names[a], &names[b]);
             let equal =
                 one.words == other.words && one.woman == other.woman && !one.words.is_empty();
-            if equal || (clear.contains(&a) && clear.contains(&b) && fits(a, b)) {
+            let both = |clear: &BTreeSet<usize>| clear.contains(&a) && clear.contains(&b);
+            let fit = both(&clear_names) && one.fits(other);
+            if equal || fit || (both(&clear_scripts) && one.may_be(other)) {
                 pairs.push((common, a, b));
             }
         }
@@ -438,12 +440,14 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
         .map(|contact| Name::read(contact.full_name.as_deref().unwrap_or_default()))
         .collect();
     let mut by_name: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
+    let mut by_umlaut: HashMap<&BTreeSet<String>, Vec<usize>> = HashMap::new();
     let mut by_email: HashMap<String, BTreeSet<usize>> = HashMap::new();
     let mut by_phone: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for (i, contact) in contacts.iter().enumerate() {
         if is_full_name(&folded[i]) {
-            for words in std::iter::once(&names[i].words).chain(&names[i].written_out) {
-                by_name.entry(words).or_default().push(i);
+            by_name.entry(&names[i].words).or_default().push(i);
+            if let Some(words) = &names[i].written_out {
+                by_umlaut.entry(words).or_default().push(i);
             }
         }
         for email in contact.emails.iter().filter(|email| email.contains('@')) {
@@ -460,6 +464,16 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     let mut pairs: Vec<(Common, usize, usize)> = Vec::new();
     for same in by_name.values() {
         pairs.extend(same.windows(2).map(|two| (Common::Name, two[0], two[1])));
+    }
+    // `Müller` beside each `Mueller`; those of one spelling are paired already.
+    for (words, umlauts) in &by_umlaut {
+        let first = by_name.get(words).and_then(|others| others.first());
+        pairs.extend(
+            umlauts
+                .iter()
+                .zip(umlauts.iter().skip(1).chain(first))
+                .map(|(&one, &other)| (Common::Name, one.min(other), one.max(other))),
+        );
     }
     for holders in by_email.values() {
         pairs.extend(sharing(holders, holders, &names, Common::Email));
@@ -697,6 +711,23 @@ mod tests {
         assert!(!are_same(&hanako, &by_phone));
         let couple = [hanako, latin("Hanako Sato", ""), latin("Ken Sato", "")];
         assert!(found(&couple).is_empty(), "{:?}", found(&couple));
+        // What was found without them stays found.
+        let zoes = ["Zoe Muller", "Zoe Mueller", "Zoë Müller", "Zoe Mueller"];
+        let zoes: Vec<_> = zoes
+            .iter()
+            .enumerate()
+            .map(|(i, name)| person(name, "", &i.to_string()))
+            .collect();
+        let count: usize = found(&zoes).iter().map(|(names, _)| names.len()).sum();
+        assert_eq!(count, 4, "{:?}", found(&zoes));
+        let family = ["Анна Иванова", "Анна", "Anna Ivanova", "Boris Ivanov"];
+        let family: Vec<_> = family
+            .iter()
+            .map(|name| person(name, "ivanov@kanjo.sg", ""))
+            .collect();
+        let groups = found(&family);
+        assert_eq!(groups.len(), 1, "{groups:?}");
+        assert_eq!(groups[0].0, ["Анна Иванова", "Анна"]);
     }
 
     #[test]
