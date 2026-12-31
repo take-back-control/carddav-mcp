@@ -529,7 +529,7 @@ pub struct ContactPageResult {
 pub struct CreateContactParams {
     /// Address-book href returned by `list_address_books`.
     pub addressbook_href: String,
-    /// The contact; `full_name` is required.
+    /// The contact; it needs `full_name`, parts of the name or an organization.
     pub contact: ContactPatch,
 }
 

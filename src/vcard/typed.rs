@@ -985,7 +985,8 @@ pub struct ContactPatch {
     /// update for the one that fits what is stored. What a version cannot hold is refused, not dropped.
     #[serde(default)]
     pub version: Option<Version>,
-    /// Required on create; cannot be cleared. For a person, send `given_name` and `family_name` as
+    /// The name as shown; cannot be cleared. Left out for a new contact, it is made from the
+    /// parts of the name, or else the organization. For a person, send `given_name` and `family_name` as
     /// well: with a company on the card, Apple devices otherwise show only the company.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub full_name: Option<String>,
@@ -1267,6 +1268,39 @@ pub fn validate(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
     Ok(())
 }
 
+/// The name of a new contact that came only in parts, else its organization.
+pub fn full_name_from_parts(patch: &ContactPatch) -> Option<String> {
+    let text = |field: &Patch<String>| match field {
+        Patch::Set(value) => Some(value.trim().to_owned()).filter(|value| !value.is_empty()),
+        _ => None,
+    };
+    let (given, family) = (text(&patch.given_name), text(&patch.family_name));
+    // 田中 裕子 is written family name first and without a space.
+    if let (Some(given), Some(family)) = (&given, &family)
+        && family.chars().chain(given.chars()).all(is_east_asian)
+    {
+        return Some(format!("{family}{given}"));
+    }
+    let parts = [
+        text(&patch.name_prefixes),
+        given,
+        text(&patch.additional_names),
+        family,
+        text(&patch.name_suffixes),
+    ];
+    let name = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        text(&patch.organization)
+    } else {
+        Some(name)
+    }
+}
+
+/// Han, kana and Hangul.
+const fn is_east_asian(letter: char) -> bool {
+    matches!(letter, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{3005}')
+}
+
 /// `FN` is required by both RFCs: present on create, never cleared on update.
 fn validate_full_name(patch: &ContactPatch, create: bool) -> Result<(), VcardError> {
     if create {
@@ -1274,7 +1308,9 @@ fn validate_full_name(patch: &ContactPatch, create: bool) -> Result<(), VcardErr
             Some(full_name) if !full_name.trim().is_empty() => {}
             _ => {
                 return Err(VcardError::Invalid(
-                    "`contact.full_name` must not be empty".to_owned(),
+                    "a new contact needs `contact.full_name`, or `given_name`, `family_name` or \
+                     `organization` to make it from"
+                        .to_owned(),
                 ));
             }
         }

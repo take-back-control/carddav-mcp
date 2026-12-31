@@ -26,16 +26,19 @@ pub fn create(
     uid: &str,
     now: DateTime<Utc>,
 ) -> Result<VCard, VcardError> {
-    typed::validate(patch, true)?;
+    let mut patch = patch.clone();
+    if patch.full_name.is_none() {
+        patch.full_name = typed::full_name_from_parts(&patch);
+    }
+    typed::validate(&patch, true)?;
     let mut card = VCard::new(version);
     card.properties.push(Property::new("PRODID", PRODID));
     card.properties
         .push(Property::new("UID", syntax::strip_line_breaks(uid)));
     // RFC 2426 requires N; RFC 6350 does not, but every client expects it.
     card.properties.push(Property::new("N", ";;;;"));
-    let mut without_version = patch.clone();
-    without_version.version = None;
-    apply(&mut card, &without_version, now)?;
+    patch.version = None;
+    apply(&mut card, &patch, now)?;
     Ok(card)
 }
 
@@ -1119,6 +1122,43 @@ mod tests {
     /// Stalwart's default rendering of a card whose data was written as 4.0:
     /// the VERSION line says 3.0, the properties say 4.0.
     const RENDERED_AS_THREE: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:fixture-rendered\r\nFN:Fixture Victor Four\r\nN:Four;Victor;;;\r\nEMAIL;TYPE=work;PREF=1:victor.work@example.test\r\nANNIVERSARY:20100601\r\nGENDER:M\r\nLANG;PREF=1:en\r\nX-UNKNOWN-EXTENSION;X-PARAM=1:keep me\r\nREV:20261010T112100Z\r\nEND:VCARD\r\n";
+
+    #[test]
+    fn a_new_contact_gets_its_full_name_from_the_parts() {
+        for (json, name) in [
+            (
+                r#"{"given_name": "Ada", "family_name": " Okafor "}"#,
+                "Ada Okafor",
+            ),
+            (
+                r#"{"given_name": "Ada", "name_prefixes": "Dr.", "family_name": "Okafor"}"#,
+                "Dr. Ada Okafor",
+            ),
+            (
+                r#"{"given_name": "裕子", "family_name": "田中"}"#,
+                "田中裕子",
+            ),
+            (
+                r#"{"given_name": "Yuko", "family_name": "田中"}"#,
+                "Yuko 田中",
+            ),
+            (r#"{"organization": "Harbour Bakery"}"#, "Harbour Bakery"),
+            (r#"{"full_name": "Mimi", "given_name": "Ada"}"#, "Mimi"),
+        ] {
+            let card = create(&patch_json(json), Version::V4, "u", Utc::now()).unwrap();
+            assert_eq!(card.text("FN").as_deref(), Some(name));
+        }
+        for json in [
+            r#"{"note": "x"}"#,
+            r#"{"full_name": " ", "given_name": "Ada"}"#,
+        ] {
+            let error = create(&patch_json(json), Version::V4, "u", Utc::now()).unwrap_err();
+            assert!(
+                error.to_string().contains("needs `contact.full_name`"),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn asking_for_3_0_on_a_card_already_rendered_as_3_0_still_normalizes_it() {
