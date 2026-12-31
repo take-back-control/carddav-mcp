@@ -1160,6 +1160,10 @@ mod tests {
                 "トム・クルーズ",
             ),
             (
+                r#"{"given_name": "ジョン", "additional_names": "フィッツジェラルド", "family_name": "ケネディ"}"#,
+                "ジョン・フィッツジェラルド・ケネディ",
+            ),
+            (
                 r#"{"given_name": "裕子", "family_name": "田中", "name_prefixes": "Dr.", "name_suffixes": "様"}"#,
                 "Dr. 田中裕子 様",
             ),

@@ -1283,7 +1283,11 @@ pub fn full_name_from_parts(patch: &ContactPatch) -> Option<String> {
         // 田中 裕子 is written family name first and without a space, but トム・クルーズ is not.
         (Some(given), Some(family)) if family.chars().chain(given.chars()).all(is_east_asian) => {
             if family.chars().chain(given.chars()).all(is_katakana) {
-                vec![Some(format!("{given}・{family}")), middle]
+                let names = std::iter::once(given)
+                    .chain(&middle)
+                    .chain(std::iter::once(family));
+                let names: Vec<&str> = names.map(String::as_str).collect();
+                vec![Some(names.join("・"))]
             } else {
                 vec![Some(format!("{family}{given}")), middle]
             }

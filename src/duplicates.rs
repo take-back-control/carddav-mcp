@@ -444,6 +444,15 @@ fn neighbours(same: &[usize], names: &[Name]) -> Vec<(Common, usize, usize)> {
             .collect();
         pairs.extend(side.windows(2).map(|two| (Common::Name, two[0], two[1])));
     }
+    // A card without a title can join only one of the two: those of one title must not need it.
+    for woman in [None, Some(true), Some(false)] {
+        let side: Vec<usize> = same
+            .iter()
+            .copied()
+            .filter(|&i| names[i].woman == woman)
+            .collect();
+        pairs.extend(side.windows(2).map(|two| (Common::Name, two[0], two[1])));
+    }
     pairs
 }
 
@@ -762,6 +771,13 @@ mod tests {
             .map(|(i, name)| person(name, "", &i.to_string()))
             .collect();
         assert_eq!(found(&far).len(), 2, "{:?}", found(&far));
+        let between = ["Herr ", "Frau ", "", "Frau "].map(|title| format!("{title}Andrea Mueller"));
+        let between: Vec<_> = between
+            .iter()
+            .enumerate()
+            .map(|(i, name)| person(name, "", &i.to_string()))
+            .collect();
+        assert_eq!(found(&between).len(), 2, "{:?}", found(&between));
         let family = ["Анна Иванова", "Анна", "Anna Ivanova", "Boris Ivanov"];
         let family: Vec<_> = family
             .iter()
