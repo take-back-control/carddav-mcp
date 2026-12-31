@@ -1143,6 +1143,26 @@ mod tests {
                 "Yuko 田中",
             ),
             (r#"{"organization": "Harbour Bakery"}"#, "Harbour Bakery"),
+            (
+                r#"{"organization": "Harbour Clinic", "name_prefixes": "Dr."}"#,
+                "Harbour Clinic",
+            ),
+            (
+                r#"{"given_name": "賢人", "family_name": "山﨑"}"#,
+                "山﨑賢人",
+            ),
+            (
+                r#"{"given_name": "太郎", "family_name": "𠮷田"}"#,
+                "𠮷田太郎",
+            ),
+            (
+                r#"{"given_name": "トム", "family_name": "クルーズ"}"#,
+                "トム・クルーズ",
+            ),
+            (
+                r#"{"given_name": "裕子", "family_name": "田中", "name_prefixes": "Dr.", "name_suffixes": "様"}"#,
+                "Dr. 田中裕子 様",
+            ),
             (r#"{"full_name": "Mimi", "given_name": "Ada"}"#, "Mimi"),
         ] {
             let card = create(&patch_json(json), Version::V4, "u", Utc::now()).unwrap();
@@ -1151,6 +1171,7 @@ mod tests {
         for json in [
             r#"{"note": "x"}"#,
             r#"{"full_name": " ", "given_name": "Ada"}"#,
+            r#"{"name_prefixes": "Dr."}"#,
         ] {
             let error = create(&patch_json(json), Version::V4, "u", Utc::now()).unwrap_err();
             assert!(

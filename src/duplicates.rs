@@ -432,27 +432,32 @@ fn by_name_only(pairs: &[(Common, usize, usize)], parents: &mut [usize]) -> BTre
 
 type ByWords<'a> = HashMap<&'a BTreeSet<String>, Vec<usize>>;
 
+/// Each card beside the next with the same words. `Herr` does not fit `Frau`, so one between two
+/// others must not keep them apart: once without the men, once without the women.
+fn neighbours(same: &[usize], names: &[Name]) -> Vec<(Common, usize, usize)> {
+    let mut pairs = Vec::new();
+    for woman in [true, false] {
+        let side: Vec<usize> = same
+            .iter()
+            .copied()
+            .filter(|&i| names[i].woman != Some(!woman))
+            .collect();
+        pairs.extend(side.windows(2).map(|two| (Common::Name, two[0], two[1])));
+    }
+    pairs
+}
+
 /// `Müller` beside each `Mueller`; those of one spelling are paired already.
-fn umlaut_pairs(by_name: &ByWords, by_umlaut: &ByWords) -> Vec<(Common, usize, usize)> {
+fn umlaut_pairs(
+    by_name: &ByWords,
+    by_umlaut: &ByWords,
+    names: &[Name],
+) -> Vec<(Common, usize, usize)> {
     let mut pairs = Vec::new();
     for (words, umlauts) in by_umlaut {
-        let first = by_name.get(words).and_then(|others| others.first());
-        pairs.extend(
-            umlauts
-                .iter()
-                .zip(umlauts.iter().skip(1).chain(first))
-                .map(|(&one, &other)| (Common::Name, one.min(other), one.max(other))),
-        );
-        // One pair can fail, as `Herr` against `Frau`: each also beside its neighbours.
         let others = by_name.get(words).into_iter().flatten();
-        let both: Vec<usize> = umlauts
-            .iter()
-            .chain(others)
-            .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        pairs.extend(both.windows(2).map(|two| (Common::Name, two[0], two[1])));
+        let both: BTreeSet<usize> = umlauts.iter().chain(others).copied().collect();
+        pairs.extend(neighbours(&Vec::from_iter(both), names));
     }
     pairs
 }
@@ -490,15 +495,16 @@ fn groups(contacts: Vec<DuplicateContact>) -> Vec<DuplicateGroup> {
     }
     let mut pairs: Vec<(Common, usize, usize)> = Vec::new();
     for same in by_name.values() {
-        pairs.extend(same.windows(2).map(|two| (Common::Name, two[0], two[1])));
+        pairs.extend(neighbours(same, &names));
     }
-    pairs.extend(umlaut_pairs(&by_name, &by_umlaut));
+    pairs.extend(umlaut_pairs(&by_name, &by_umlaut, &names));
     for holders in by_email.values() {
         pairs.extend(sharing(holders, holders, &names, Common::Email));
     }
     pairs.extend(sharing_phone(&by_phone, &names));
     // The same answer each time, whatever the order of the maps: names first.
     pairs.sort_unstable_by_key(|&(common, a, b)| (std::cmp::Reverse(common), a, b));
+    pairs.dedup();
 
     let mut parents: Vec<usize> = (0..contacts.len()).collect();
     // The different names in each group. All of them must fit, or `Anna` would join
@@ -747,6 +753,15 @@ mod tests {
             found(&two)[0].0,
             ["Frau Andrea Mueller", "Frau Andrea Müller"]
         );
+        let far = ["Herr", "Frau", "Herr"].map(|title| format!("{title} Andrea Mueller"));
+        let far: Vec<_> = far
+            .iter()
+            .map(String::as_str)
+            .chain(["Frau Andrea Müller"])
+            .enumerate()
+            .map(|(i, name)| person(name, "", &i.to_string()))
+            .collect();
+        assert_eq!(found(&far).len(), 2, "{:?}", found(&far));
         let family = ["Анна Иванова", "Анна", "Anna Ivanova", "Boris Ivanov"];
         let family: Vec<_> = family
             .iter()

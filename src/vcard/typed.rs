@@ -1275,30 +1275,36 @@ pub fn full_name_from_parts(patch: &ContactPatch) -> Option<String> {
         _ => None,
     };
     let (given, family) = (text(&patch.given_name), text(&patch.family_name));
-    // 田中 裕子 is written family name first and without a space.
-    if let (Some(given), Some(family)) = (&given, &family)
-        && family.chars().chain(given.chars()).all(is_east_asian)
-    {
-        return Some(format!("{family}{given}"));
+    let middle = text(&patch.additional_names);
+    if given.is_none() && family.is_none() && middle.is_none() {
+        return text(&patch.organization);
     }
-    let parts = [
-        text(&patch.name_prefixes),
-        given,
-        text(&patch.additional_names),
-        family,
-        text(&patch.name_suffixes),
-    ];
-    let name = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
-    if name.is_empty() {
-        text(&patch.organization)
-    } else {
-        Some(name)
-    }
+    let core = match (&given, &family) {
+        // 田中 裕子 is written family name first and without a space, but トム・クルーズ is not.
+        (Some(given), Some(family)) if family.chars().chain(given.chars()).all(is_east_asian) => {
+            if family.chars().chain(given.chars()).all(is_katakana) {
+                vec![Some(format!("{given}・{family}")), middle]
+            } else {
+                vec![Some(format!("{family}{given}")), middle]
+            }
+        }
+        _ => vec![given, middle, family],
+    };
+    let parts: Vec<String> = std::iter::once(text(&patch.name_prefixes))
+        .chain(core)
+        .chain(std::iter::once(text(&patch.name_suffixes)))
+        .flatten()
+        .collect();
+    Some(parts.join(" "))
+}
+
+const fn is_katakana(letter: char) -> bool {
+    matches!(letter, '\u{30a0}'..='\u{30ff}')
 }
 
 /// Han, kana and Hangul.
 const fn is_east_asian(letter: char) -> bool {
-    matches!(letter, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{3005}')
+    matches!(letter, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{3005}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
 }
 
 /// `FN` is required by both RFCs: present on create, never cleared on update.

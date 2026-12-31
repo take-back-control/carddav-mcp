@@ -77,7 +77,7 @@ pub fn map_carddav_err(error: CardDavError) -> ErrorData {
     }
 }
 
-/// Create a contact. `fields.full_name` must already be set.
+/// Create a contact. Its full name can come from the parts, see [`vcard_patch::create`].
 pub async fn create(
     client: &CardDavClient,
     token: &str,
@@ -86,7 +86,6 @@ pub async fn create(
     now: DateTime<Utc>,
 ) -> Result<Written, ErrorData> {
     let version = fields.version.unwrap_or(Version::V3);
-    typed::validate(fields, true).map_err(map_vcard_err)?;
     let uid = fields.uid.clone().unwrap_or_else(generate_uid);
     typed::validate_uid(&uid).map_err(map_vcard_err)?;
     let card = vcard_patch::create(fields, version, &uid, now).map_err(map_vcard_err)?;
@@ -740,6 +739,21 @@ mod tests {
         let (_, uid) = error.message.split_once("`contact.uid` set to `").unwrap();
         let uid = uid.split('`').next().unwrap();
         assert!(typed::validate_uid(uid).is_ok(), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn a_name_in_parts_is_enough_to_create_a_contact() {
+        let fake = FakeStalwart::start(Version::V3, true).await;
+        let fields = patch(r#"{"given_name": "Ada", "family_name": "Okafor"}"#);
+        let written = create(&fake.client(), TOKEN, BOOK, &fields, now())
+            .await
+            .unwrap();
+        assert!(written.vcard.contains("\r\nFN:Ada Okafor\r\n"));
+        let nameless = patch(r#"{"note": "x"}"#);
+        let error = create(&fake.client(), TOKEN, BOOK, &nameless, now())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("needs `contact.full_name`"));
     }
 
     #[tokio::test]
