@@ -981,8 +981,8 @@ pub struct ContactPatch {
     /// Never changes on update.
     #[serde(default)]
     pub uid: Option<String>,
-    /// vCard version to write. Omit for 3.0 on create, which most apps expect, and on
-    /// update for the one that fits what is stored. What a version cannot hold is refused, not dropped.
+    /// vCard version to write. Omit on create for 3.0, which most apps expect, or 4.0
+    /// for `kind` `org` and `location`; on update for the one that fits what is stored. What a version cannot hold is refused, not dropped.
     #[serde(default)]
     pub version: Option<Version>,
     /// The name as shown; cannot be cleared. Left out for a new contact, it is made from the

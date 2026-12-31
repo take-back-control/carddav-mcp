@@ -91,14 +91,14 @@ pub async fn create(
         _ => String::new(),
     };
     let version = fields.version.unwrap_or(match kind.as_str() {
-        "" | "group" => Version::V3,
+        "org" | "location" => Version::V4,
         // What every contact is that says nothing else.
         "individual" => {
             fields.kind = Patch::Keep;
             Version::V3
         }
-        // Version 3.0 has no others.
-        _ => Version::V4,
+        // Version 3.0 has only `group`, and refuses what is not known by its name.
+        _ => Version::V3,
     });
     let uid = fields.uid.clone().unwrap_or_else(generate_uid);
     typed::validate_uid(&uid).map_err(map_vcard_err)?;
@@ -790,6 +790,11 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message.contains("not representable"));
+        let fields = patch(r#"{"full_name": "Jane Doe", "kind": "person"}"#);
+        let error = create(&fake.client(), TOKEN, BOOK, &fields, now())
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("KIND:person"), "{}", error.message);
     }
 
     #[tokio::test]

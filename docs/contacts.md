@@ -13,6 +13,7 @@ comes back as text in `vcard`, with `parse_error`.
 
 `create_contact` writes vCard 3.0 by default, which is what Apple and most
 CardDAV clients expect, or RFC 6350 vCard 4.0 with `version: "4.0"`.
+A new contact with `kind` `org` or `location` is written as 4.0 when `version` is left out.
 `update_contact` changes only the fields it is given: omitted fields keep
 their stored value, `null` removes one, and every property the call does not
 name (`PHOTO`, `ADR`, `X-ABRELATEDNAMES`, unknown extensions) is preserved as

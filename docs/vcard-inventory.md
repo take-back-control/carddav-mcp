@@ -39,7 +39,8 @@ call is a conflict and the call is refused before anything is fetched.
 
 ## Versions
 
-Create writes vCard 3.0 unless `version: "4.0"` is given. Update without a
+Create writes vCard 3.0 unless `version: "4.0"` is given, or `version` is left out and
+`kind` is `org` or `location`, which only 4.0 has. Update without a
 `version` writes the card in the version its data is in: the one whose
 rendering has no construct foreign to it, the server's default when both are
 clean. Only a card that mixes both versions is converted, to the default one.
