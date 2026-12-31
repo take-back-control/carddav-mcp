@@ -154,6 +154,41 @@ fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolRes
     ))
 }
 
+/// The most that one read may answer. Nobody can use more, and a single card
+/// with a hundred thousand addresses would make such an answer.
+const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fails once more than [`MAX_RESULT_BYTES`] were written, so that an oversized
+/// result is refused without building it.
+struct ResultSize(usize);
+
+impl std::io::Write for ResultSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > MAX_RESULT_BYTES {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`structured_result`] for reads. A write must not fail once it is done.
+fn read_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    if serde_json::to_writer(ResultSize(0), value).is_err_and(|error| error.is_io()) {
+        return Err(ErrorData::new(
+            rmcp::model::ErrorCode(audit::RESULT_CAP_CODE),
+            "the answer would be longer than 2 MB; ask for fewer contacts with `limit`, or search \
+             for other words. One very large contact can be the cause",
+            None,
+        ));
+    }
+    structured_result(value)
+}
+
 fn missing_identity_err() -> ErrorData {
     ErrorData::internal_error("no authenticated identity in request context", None)
 }
@@ -671,7 +706,7 @@ impl CardDavMcpService {
                 })
                 .collect::<Vec<_>>();
             count = Some(books.len());
-            structured_result(&AddressBooksResult {
+            read_result(&AddressBooksResult {
                 address_books: books,
             })
         }
@@ -727,7 +762,7 @@ impl CardDavMcpService {
             .await?;
             let result = page_result(page);
             count = Some(result.contacts.len());
-            structured_result(&result)
+            read_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -802,7 +837,7 @@ impl CardDavMcpService {
             let (scan, books) = scan;
             let result = birthdays_result(scan, &books, today, params.days);
             count = Some(result.birthdays.len());
-            structured_result(&result)
+            read_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -849,7 +884,7 @@ impl CardDavMcpService {
                 .await
                 .map_err(map_carddav_err)?;
             count = Some(found.duplicates.len());
-            structured_result(&found)
+            read_result(&found)
         }
         .instrument(span.clone())
         .await;
@@ -933,7 +968,7 @@ impl CardDavMcpService {
                 })
             });
             let (people_in_groups, all) = self.carddav.people(&token.0, &books, members).await;
-            structured_result(&ContactsResult {
+            read_result(&ContactsResult {
                 suspicious: people_in_groups.iter().any(|one| {
                     is_suspicious(&one.name) || one.email.as_deref().is_some_and(is_suspicious)
                 }),
@@ -1088,7 +1123,7 @@ impl CardDavMcpService {
                 params.version,
             )
             .await?;
-            structured_result(&contact_summary(contact))
+            read_result(&contact_summary(contact))
         }
         .instrument(span.clone())
         .await;
@@ -1142,7 +1177,7 @@ impl CardDavMcpService {
             .await?;
             let result = sync_result(output);
             count = Some(result.contacts.len() + result.deleted.len());
-            structured_result(&result)
+            read_result(&result)
         }
         .instrument(span.clone())
         .await;
@@ -1594,6 +1629,14 @@ mod tests {
     /// The mapping from a scan to the answer: next occurrence across the
     /// leap day, age only with a year, order by distance then name, and the
     /// counts passed through.
+    #[test]
+    fn an_answer_that_is_too_long_is_refused() {
+        let fits = "x".repeat(MAX_RESULT_BYTES - 2);
+        assert!(read_result(&fits).is_ok());
+        let error = read_result(&format!("{fits}x")).unwrap_err();
+        assert_eq!(error.code.0, audit::RESULT_CAP_CODE);
+    }
+
     #[test]
     fn birthdays_result_maps_dates_ages_order_and_counts() {
         let today = NaiveDate::from_ymd_opt(2027, 2, 27).unwrap();

@@ -70,6 +70,10 @@ pub fn sanitize_resource_id(id: &str) -> &str {
 
 /// JSON-RPC application code: caller exceeded their per-minute quota.
 pub const RATE_LIMITED_CODE: i32 = -32029;
+
+/// JSON-RPC error code for an answer that would be longer than one read may
+/// give, so that it is visible in the audit log.
+pub const RESULT_CAP_CODE: i32 = -32027;
 /// JSON-RPC application code: the Logto bearer expired / was rejected by
 /// Stalwart. Used by `react_to_auth_expiry` to mark the rewritten error.
 pub const AUTH_EXPIRED_CODE: i32 = -32028;
@@ -83,6 +87,7 @@ pub const fn error_class(err: &ErrorData) -> &'static str {
         -32602 => "invalid_params",
         -32603 => "internal",
         RATE_LIMITED_CODE => "rate_limited",
+        RESULT_CAP_CODE => "result_cap",
         AUTH_EXPIRED_CODE => "auth_expired",
         _ => "other",
     }

@@ -1534,6 +1534,7 @@ fn parse_multistatus_full(xml: &[u8]) -> Result<ParsedMultistatus, CardDavError>
     let mut capture: Option<Capture> = None;
     let mut output = ParsedMultistatus::default();
     let mut sync_token = String::new();
+    let mut root: Option<String> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -1549,6 +1550,7 @@ fn parse_multistatus_full(xml: &[u8]) -> Result<ParsedMultistatus, CardDavError>
                 } else if name == "sync-token" && parent == Some("multistatus") {
                     capture = Some(Capture::SyncToken);
                 }
+                root.get_or_insert_with(|| name.clone());
                 stack.push(name);
             }
             Ok(Event::Empty(event)) => {
@@ -1556,6 +1558,7 @@ fn parse_multistatus_full(xml: &[u8]) -> Result<ParsedMultistatus, CardDavError>
                 if let Some(item) = current.as_mut() {
                     note_marker(item, &name, stack.last().map(String::as_str));
                 }
+                root.get_or_insert(name);
             }
             Ok(Event::Text(text)) => {
                 if let Some(kind) = capture {
@@ -1609,6 +1612,14 @@ fn parse_multistatus_full(xml: &[u8]) -> Result<ParsedMultistatus, CardDavError>
             Err(error) => return Err(CardDavError::Xml(error.to_string())),
         }
         buf.clear();
+    }
+    // An answer that is something else, or is cut off, must not read as an
+    // empty or a shorter address book.
+    if root.as_deref() != Some("multistatus") {
+        return Err(CardDavError::Xml("the answer is not a list".to_owned()));
+    }
+    if !stack.is_empty() {
+        return Err(CardDavError::Xml("the answer is cut off".to_owned()));
     }
     output.sync_token = Some(sync_token).filter(|value| !value.trim().is_empty());
     Ok(output)
@@ -1801,6 +1812,28 @@ mod tests {
         assert_eq!(parsed[0].addressbook_homes, vec!["/dav/card/u/".to_owned()]);
         assert!(parsed[1].is_addressbook);
         assert_eq!(parsed[1].display_name.as_deref(), Some("Personal & Shared"));
+    }
+
+    #[test]
+    fn a_strange_or_cut_off_answer_is_not_an_empty_list() {
+        for xml in [
+            "",
+            "<html><body>login</body></html>",
+            r#"<d:multistatus xmlns:d="DAV:">"#,
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href></d:response>"#,
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/a</d:href>"#,
+        ] {
+            assert!(parse_multistatus(xml.as_bytes()).is_err(), "{xml}");
+        }
+        for xml in [
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>"#,
+            r#"<multistatus xmlns="DAV:"></multistatus>"#,
+        ] {
+            assert!(
+                parse_multistatus(xml.as_bytes()).unwrap().is_empty(),
+                "{xml}"
+            );
+        }
     }
 
     #[test]
