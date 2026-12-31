@@ -169,7 +169,7 @@ pub enum EntryInput {
         #[serde(default)]
         types: Vec<String>,
         /// Preferred among its kind. Most apps do not show it on a contact stored as
-        /// vCard 4.0; the answer warns then.
+        /// vCard 4.0; the answer warns when the mark is new.
         #[serde(default)]
         preferred: bool,
         #[serde(default)]
