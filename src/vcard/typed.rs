@@ -168,6 +168,8 @@ pub enum EntryInput {
         value: String,
         #[serde(default)]
         types: Vec<String>,
+        /// Preferred among its kind. Most apps do not show it on a contact stored as
+        /// vCard 4.0; the answer warns then.
         #[serde(default)]
         preferred: bool,
         #[serde(default)]
